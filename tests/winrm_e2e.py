@@ -30,6 +30,13 @@ from dfirconsole.bus import EventBus  # noqa: E402
 from dfirconsole.config import Settings  # noqa: E402
 from dfirconsole.pipeline import Case  # noqa: E402
 
+# The Windows runner's console is cp1252: the step heads use "▶".
+for stream in (sys.stdout, sys.stderr):
+    try:
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 failures: list[str] = []
 
 
