@@ -312,7 +312,16 @@ or **Settings → Evidence source → Remote host**, fill in the host, click
 | Fetch | | the archive is downloaded in 4 MB chunks, its **SHA-256** checked against the one the host computed |
 | Clean up | the temporary folder is deleted, **even if a step failed** | |
 | System context | the **same commands** as a live capture: `systeminfo`, `Get-LocalUser`, `netstat -ano`, `tasklist`, `auditpol`, `Get-WinEvent -ListLog`, the C:\ listing | the **same parsers** |
-| Timeline, analysis, YARA, report | | exactly as for a local collection |
+| YARA (THOR Lite) | THOR is pushed to `C:\Windows\Temp\Kage-<case>-thor` and scans the host's **own disk** (default scope `C:\Users; C:\ProgramData; C:\Windows\Temp; C:\PerfLogs`), then the folder is deleted | its log is fetched and parsed |
+| Timeline, analysis, report | | Hayabusa runs here, **only** on the event logs from the archive fetched in this run |
+| Defender exclusion | | optional, here only: keeps Defender from quarantining the evidence you fetched |
+
+**Nothing is read from your own machine.** Your workstation stores the
+evidence and runs Hayabusa, that is all. The timeline reads only the logs
+from the archive just fetched, never your own `winevt\Logs` or an older
+case folder. If you switch the source after a collection, the timeline step
+refuses the old logs and asks you to collect again. Administrator rights are
+needed on the **remote host**, not on your workstation.
 
 Everything is recorded in `output\<case>-remote-manifest.json`: host, account,
 transport, CyLR hash, archive hash, start and end times, clean-up status. The
@@ -326,7 +335,10 @@ on a simulated host: the remote capture and the live capture of that host give
 **identical** system context and identical event logs, byte for byte.
 `tests/e2e_sources.py` goes further with the real Hayabusa and real attack
 logs: collector, live, log folder, remote and seven image formats all give
-the same timeline (43 events, 5 critical, 15 high on the sample set).
+the same timeline (43 events, 5 critical, 15 high on the sample set). CI also runs the
+whole remote chain over a **real WinRM session** on a Windows runner (real
+CyLR pushed and run, real Hayabusa) and checks the evidence comes from the
+fetched archive, not from the runner's own logs.
 
 ### What the remote host needs
 
@@ -922,13 +934,14 @@ kage.exe --version                     print the version
 
 python preflight.py D:\CASE42          check another workspace
 
-python -m pytest tests/ -q             158 tests, disk images and remote hosts included
+python -m pytest tests/ -q             164 tests, disk images and remote hosts included
 python tests/ui_check.py               browser: full chain, reading pane
 python tests/ui_nav.py                 browser: navigation, counts, histogram
 python tests/ui_flood.py               browser: 6000 log lines at once
 python tests/ui_buttons.py             browser: every button, filter and export
 python tests/e2e_sources.py --hayabusa <dir> --logs <evtx dir> [--images <dir>]
                                        every source, real Hayabusa, same results
+python tests/winrm_e2e.py <host> <user> <password>   real WinRM: full remote chain against a lab host
 python tests/score_eval.py <hayabusa verbose csv>
                                        score calibration on ~1 000 real cases
 ```
