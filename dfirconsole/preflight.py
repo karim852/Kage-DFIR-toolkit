@@ -68,8 +68,16 @@ def main(argv: list[str] | None = None) -> int:
           "pip install pypsrp — only needed for remote triage", blocking=False)
 
     print("\nRights and disk space")
-    check(is_admin(), "console running as administrator",
-          "the collector, the Defender exclusion and THOR all need it", blocking=False)
+    source = (settings.logs_source or "collector").lower()
+    if source in ("remote", "image"):
+        # Remote: the rights that count are the remote account's, checked when
+        # the session opens. Image: nothing needs elevation.
+        print("  [i]    administrator rights here: only for the optional Defender "
+              "exclusion of the workspace" + (" (the remote account needs them on the host)"
+                                              if source == "remote" else ""))
+    else:
+        check(is_admin(), "console running as administrator",
+              "the collector, the Defender exclusion and THOR all need it", blocking=False)
     check(sys.version_info >= (3, 10), "Python 3.10 or newer")
     if workspace.exists():
         free = shutil.disk_usage(workspace).free / (1024 ** 3)
@@ -151,6 +159,10 @@ def main(argv: list[str] | None = None) -> int:
         licence = next(iter(thor.parent.glob("*.lic")), None)
         check(licence is not None, "THOR licence file (*.lic)",
               "THOR refuses to start without a licence", blocking=False)
+        if (settings.logs_source or "").lower() == "remote":
+            check(thor.suffix.lower() == ".exe", "THOR Lite Windows build, pushed to the remote host",
+                  "the remote host runs Windows: put the Windows THOR Lite folder here",
+                  blocking=False)
 
     print("\nEnrichment and summary")
     for label, value in (("VirusTotal", settings.virustotal_key),

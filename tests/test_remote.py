@@ -273,3 +273,78 @@ def test_winrm_transport_uses_negotiate_and_explains_errors(monkeypatch) -> None
     implicit.run(["netstat", "-ano"])
     assert "username" not in implicit._client.options
     assert implicit._client.options["port"] == 5986
+
+
+# --- nothing from the analyst's own machine ---------------------------------
+def test_logs_come_only_from_the_fetched_archive(remote_case, host: Path) -> None:
+    """An older "Logs" folder elsewhere in the workspace (a live collection of
+    this workstation, say) must never be picked up for the remote host."""
+    case = remote_case()
+    decoy = Path(case.settings.root) / "evidence" / "THIS-WORKSTATION" / "Logs"
+    decoy.mkdir(parents=True)
+    (decoy / "Security.evtx").write_bytes(b"ElfFile\0")
+    import os, time
+    future = time.time() + 3600
+    os.utime(decoy, (future, future))       # newer than anything unpacked
+    asyncio.run(case.run(["collect"]))
+    assert case.steps["collect"].status == "done", case.steps["collect"].message
+    assert "THIS-WORKSTATION" not in str(case.logs_dir)
+    assert str(case.logs_dir).startswith(str(case.settings.evidence_dir / "RMT-TEST"))
+
+
+def test_timeline_refuses_logs_from_another_source(remote_case, host: Path) -> None:
+    case = remote_case()
+    case.logs_dir = Path("C:/Windows/System32/winevt/Logs")
+    case.logs_origin = "live"
+    asyncio.run(case.run(["timeline"]))
+    assert case.steps["timeline"].status == "failed"
+    assert "collected from the live source" in case.steps["timeline"].message
+
+
+def test_yara_runs_on_the_remote_host(remote_case, host: Path) -> None:
+    case = remote_case()
+    thor = case.settings.thor_dir / "thor64-lite.exe"
+    thor.parent.mkdir(parents=True, exist_ok=True)
+    thor.write_bytes(b"MZ THOR")
+    (case.settings.thor_dir / "thor-lite.lic").write_text("licence")
+    (case.settings.thor_dir / "signatures").mkdir()
+    (case.settings.thor_dir / "signatures" / "rules.yar").write_text("rule x { condition: true }")
+    (case.settings.thor_dir / "OLDHOST_thor_2026-01-01.txt").write_text("old report")
+
+    import dfirconsole.pipeline as pipeline_module
+    original_admin = pipeline_module.is_admin
+    pipeline_module.is_admin = lambda: False      # not elevated here: must not matter
+    try:
+        asyncio.run(case.run(["yara"]))
+    finally:
+        pipeline_module.is_admin = original_admin
+
+    step = case.steps["yara"]
+    assert step.status == "done", step.message
+    assert "WS-FINANCE-07" in step.message
+    assert [a["file"] for a in case.thor["alerts"]] == ["C:\\Tools\\mimi.exe"]
+    assert case.thor["warnings"] == 1
+    # Default scope: the hot folders of the remote host.
+    assert not (host / "C" / "Windows" / "Temp" / "Kage-RMT-TEST-thor").exists()
+    assert (case.settings.output_dir / "thor-lite.log").exists()
+    assert not (case.settings.output_dir / "thor-push.zip").exists()
+
+
+def test_yara_remote_needs_the_windows_build(remote_case, host: Path) -> None:
+    case = remote_case()
+    case.settings.thor_dir.mkdir(parents=True, exist_ok=True)
+    (case.settings.thor_dir / "thor-lite").write_bytes(b"\x7fELF")
+    asyncio.run(case.run(["yara"]))
+    assert case.steps["yara"].status in ("failed", "skipped")   # optional step
+    assert "not the Windows build" in case.steps["yara"].message
+
+
+def test_remote_hints_say_where_each_step_runs(remote_case) -> None:
+    case = remote_case()
+    case._refresh_step_hints()
+    assert "run there" in case.steps["yara"].hint and case.steps["yara"].admin is False
+    assert "this workstation" in case.steps["defender"].hint.lower()
+    case.settings.logs_source = "collector"
+    case._refresh_step_hints()
+    assert case.steps["yara"].admin is True
+    assert case.steps["defender"].hint == "Add-MpPreference -ExclusionPath"

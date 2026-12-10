@@ -70,3 +70,47 @@ jobs:
 
       - name: Load — 6000 log lines at once
         run: sudo -E env "PATH=$PATH" "PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright" python tests/ui_flood.py
+
+  winrm:
+    name: Remote triage over real WinRM
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      # The runner plays the remote host: WinRM on, a local administrator
+      # account, and the UAC setting that lets a local account keep its
+      # rights over the network (a domain admin does not need it).
+      - name: Turn the runner into a WinRM target
+        shell: pwsh
+        run: |
+          Enable-PSRemoting -Force -SkipNetworkProfileCheck
+          $password = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 20 | ForEach-Object {[char]$_}) + "!a1"
+          New-LocalUser -Name kage-e2e -Password (ConvertTo-SecureString $password -AsPlainText -Force) -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group Administrators -Member kage-e2e
+          New-ItemProperty -Path HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System `
+            -Name LocalAccountTokenFilterPolicy -Value 1 -PropertyType DWord -Force | Out-Null
+          "::add-mask::$password"
+          "KAGE_E2E_PASSWORD=$password" >> $env:GITHUB_ENV
+          Test-WSMan 127.0.0.1 | Out-Null
+
+      - name: Full remote chain — real CyLR, real Hayabusa, explicit account
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python tests/winrm_e2e.py 127.0.0.1 kage-e2e "${{ env.KAGE_E2E_PASSWORD }}"
+
+      # How most analysts run it: as a domain admin, no password typed.
+      - name: Collection with the current session's credentials
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python tests/winrm_e2e.py 127.0.0.1 - - --implicit

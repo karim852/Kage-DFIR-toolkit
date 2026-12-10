@@ -260,7 +260,16 @@ function updateCounters() {
 
 /* Only the fields that matter for the chosen evidence source are shown: a
    CyLR argument field next to a disk image path invites the wrong edit. */
+// The YARA scope is a path on whichever machine THOR runs on.
+function describeYaraScope(source) {
+  const input = $("#setYaraPath");
+  input.placeholder = source === "remote"
+    ? "on the remote host — empty: C:\\Users; C:\\ProgramData; C:\\Windows\\Temp; C:\\PerfLogs"
+    : "C:\\ or C:\\Users\\target";
+}
+
 function showSourceFields() {
+  describeYaraScope($("#setLogsSource").value);
   const source = $("#setLogsSource").value;
   document.querySelectorAll("#drawer [data-source]").forEach((field) => {
     field.hidden = !field.dataset.source.split(" ").includes(source);

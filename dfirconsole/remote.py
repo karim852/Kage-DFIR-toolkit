@@ -296,6 +296,14 @@ class SimulatedTransport:
 
         if tool.startswith("cylr"):
             return self._cylr(argv)
+        if tool.startswith("thor"):
+            return self._thor(argv)
+        if "Expand-Archive" in script:
+            source = re.search(r"-LiteralPath '([^']+)'", script).group(1)
+            target = re.search(r"-DestinationPath '([^']+)'", script).group(1)
+            with zipfile.ZipFile(self._local(source)) as archive:
+                archive.extractall(self._local(target))
+            return 0, ""
         for name in ("systeminfo", "tasklist", "netstat", "auditpol"):
             if tool.startswith(name):
                 return 0, self._recorded(f"{name}.txt")
@@ -355,6 +363,17 @@ class SimulatedTransport:
                     archive.write(item, f"C/{item.relative_to(drive).as_posix()}")
                     picked += 1
         return 0, f"Collected {picked} artefacts into {name}"
+
+    def _thor(self, argv: list[str]) -> tuple[int, str]:
+        """Writes the profile's recorded THOR log where --logfile asks, after
+        checking the pushed folder holds the scanner it is supposed to run."""
+        scanner = self._local(argv[0])
+        if not scanner.exists():
+            return 1, f"{argv[0]} not found on the host"
+        log = self._local(argv[argv.index("--logfile") + 1])
+        log.write_text(self._recorded("thor.log") or "", encoding="utf-8")
+        self.thor_scopes = [argv[i + 1] for i, a in enumerate(argv) if a in ("-p", "--path")]
+        return 0, "THOR Lite scan finished"
 
     def put(self, local: Path, remote: str) -> None:
         target = self._local(remote)

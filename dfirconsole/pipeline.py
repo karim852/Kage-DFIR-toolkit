@@ -37,6 +37,18 @@ from .enrich import Enricher
 PENDING, RUNNING, DONE, FAILED, SKIPPED = "pending", "running", "done", "failed", "skipped"
 
 
+def _zip_folder(folder: Path, destination: Path) -> None:
+    """One archive of a tool folder, to push it in a single transfer. THOR's
+    own previous logs stay behind."""
+    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+        for item in sorted(folder.rglob("*")):
+            name = item.name.lower()
+            # THOR's reports are named <HOST>_thor_<date>.txt/.html.
+            if not item.is_file() or name.endswith(".log") or "_thor_" in name:
+                continue
+            archive.write(item, item.relative_to(folder).as_posix())
+
+
 def human_size(size: int) -> str:
     """A small test collection is not "0 MB"."""
     for unit, scale in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
@@ -136,6 +148,9 @@ class Case:
         self._image_target = None
         # Remote triage: what was collected from which host, and how.
         self.remote: dict | None = None
+        # Evidence source the logs in hand were collected from, so a run whose
+        # source changed since cannot analyse the wrong machine's logs.
+        self.logs_origin: str | None = None
         self.running = False
         self.started_at: float | None = None
         self.finished_at: float | None = None
@@ -166,6 +181,7 @@ class Case:
                 default_on=step_id != "yara",
             )
             self.order.append(step_id)
+        self._default_hints = {spec[0]: spec[2] for spec in specs}
 
     def _refresh_step_hints(self) -> None:
         """Keep step descriptions true to the selected evidence source.
@@ -182,8 +198,15 @@ class Case:
             collect.admin = False
             system.hint = f"Same commands as a live capture, run on {host}"
             system.admin = False
-            tools.hint = "CyLR (pushed to the remote host) and Hayabusa"
-        elif source == "image":
+            tools.hint = "CyLR and THOR (pushed to the remote host), Hayabusa (here)"
+            self.steps["yara"].hint = f"THOR Lite pushed to {host}, run there, log fetched"
+            self.steps["yara"].admin = False
+            self.steps["defender"].hint = "On this workstation: protects the fetched evidence"
+            return
+        self.steps["yara"].hint = self._default_hints["yara"]
+        self.steps["yara"].admin = True
+        self.steps["defender"].hint = self._default_hints["defender"]
+        if source == "image":
             name = Path(self.settings.image_path).name or "no image selected"
             collect.hint = f"Disk image: {name} — logs, hives, executables"
             collect.admin = False
@@ -392,7 +415,18 @@ class Case:
         if free < 5:
             self.log("Under 5 GB free — the collection is likely to fail.",
                      level="warn", step="workspace")
-        if IS_WINDOWS and not is_admin():
+        source = (settings.logs_source or "collector").lower()
+        if source == "remote":
+            # The rights that matter are the remote account's, checked when
+            # the session opens; this machine only stores and analyses.
+            self.log(f"Target: {settings.remote_host or 'no host set'} over WinRM. This "
+                     "workstation only stores the evidence and runs Hayabusa; collection, "
+                     "system context and YARA run on the remote host.",
+                     level="ok", step="workspace")
+        elif source == "image":
+            self.log("Target: the disk image. Nothing is read from this machine.",
+                     level="ok", step="workspace")
+        elif IS_WINDOWS and not is_admin():
             self.log(
                 "Console NOT elevated: Defender, the collector and THOR will "
                 "fail. Restart with right-click -> Run as administrator.",
@@ -411,6 +445,9 @@ class Case:
                 "right-click -> Run as administrator."
             )
         path = str(self.settings.root)
+        if (self.settings.logs_source or "").lower() == "remote":
+            self.log("On this workstation, not on the remote host: keeps Defender from "
+                     "quarantining the evidence fetched into the workspace.", step="defender")
         _, output = await self.run_command(
             ["powershell", "-NoProfile", "-Command",
              f"Add-MpPreference -ExclusionPath '{path}' ; "
@@ -621,6 +658,11 @@ class Case:
         self.log(f"Received {downloaded // 1024} KB into {target}", level="ok", step=step_id)
 
     async def step_collect(self) -> str:
+        summary = await self._collect()
+        self.logs_origin = (self.settings.logs_source or "collector").lower()
+        return summary
+
+    async def _collect(self) -> str:
         settings = self.settings
         if settings.demo_mode:
             return await self._demo_collect()
@@ -690,7 +732,7 @@ class Case:
             raise StepFailure(f"CyLR produced no archive — {explain_exit(code)}.{hint}")
 
         produced = self._unpack_collection(archive)
-        self.logs_dir = self._find_logs_dir(extra=produced)
+        self.logs_dir = self._find_logs_dir(extra=produced, only=True)
         if self.logs_dir is None:
             raise StepFailure(
                 f"Archive {archive.name} unpacked but it contains no event "
@@ -821,7 +863,7 @@ class Case:
         self.remote = {**record, "manifest": manifest.name}
 
         produced = self._unpack_collection(local)
-        self.logs_dir = self._find_logs_dir(extra=produced)
+        self.logs_dir = self._find_logs_dir(extra=produced, only=True)
         if self.logs_dir is None:
             raise StepFailure(f"Archive {archive_name} unpacked but it contains no event "
                               "logs. Try --force-native in the CyLR arguments.")
@@ -990,14 +1032,16 @@ class Case:
             )
         return f"{len(evtx)} EVTX from {path}"
 
-    def _find_logs_dir(self, extra: list[Path] | None = None) -> Path | None:
+    def _find_logs_dir(self, extra: list[Path] | None = None, only: bool = False) -> Path | None:
         """Find the log folder produced by the collector.
 
-        Collectors write a folder named after the host in their working
-        directory; case and location vary by version. Cast a wide net and keep
-        the most recent match.
+        After a collection, `only` restricts the search to what that archive
+        unpacked: searching the whole workspace could pick an older collection,
+        another host's logs, or this workstation's own. Without a collection in
+        this session, only the evidence folder is searched, never the rest of
+        the workspace.
         """
-        roots = [self.settings.evidence_dir, *(extra or []), self.settings.root]
+        roots = list(extra or []) if only else [*(extra or []), self.settings.evidence_dir]
         candidates: list[Path] = []
         for root in roots:
             if not root.exists():
@@ -1309,12 +1353,19 @@ class Case:
             build_demo_timeline(settings.timeline_csv)
             return str(settings.timeline_csv)
 
+        source = (settings.logs_source or "collector").lower()
+        if self.logs_dir and self.logs_origin and self.logs_origin != source:
+            raise StepFailure(
+                f"The logs in hand were collected from the {self.logs_origin} source "
+                f"({self.logs_dir}), but the evidence source is now {source}. Run "
+                "the collection again first, so the timeline is built from the right machine.")
         hayabusa = self.find_hayabusa()
         if hayabusa is None:
             raise StepFailure(f"Hayabusa not found under {settings.tools_dir}. Run the \"Locate the tooling\" step.")
         logs = self.logs_dir or self._find_logs_dir()
         if not logs:
             raise StepFailure("No log directory: run the collection first.")
+        self.log(f"Logs analysed: {logs}", step="timeline")
         self.logs_dir = logs
         settings.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1502,6 +1553,8 @@ class Case:
                 "THOR Lite not found. Nextron requires registration: drop "
                 f"thor64-lite.exe and its licence file into {settings.thor_dir}."
             )
+        if (settings.logs_source or "").lower() == "remote":
+            return await self._yara_remote(thor)
         if not is_admin():
             raise StepFailure(
                 "THOR Lite requires elevation. Restart the console as administrator."
@@ -1601,6 +1654,95 @@ class Case:
                  f"{len(self.thor.get('entries', []))} verdict(s) in total.",
                  level="ok", step="yara")
         return f"{len(self.thor['alerts'])} alert(s) over {target.name or target}"
+
+    # Folders a remote sweep covers when no scope is set: where tooling is
+    # dropped, the same places the disk-image extraction looks at.
+    REMOTE_YARA_SCOPE = ("C:\\Users", "C:\\ProgramData", "C:\\Windows\\Temp", "C:\\PerfLogs")
+
+    async def _yara_remote(self, thor: Path) -> str:
+        """THOR Lite on the remote host itself.
+
+        Scanning here would only cover what CyLR brought back (logs, hives,
+        $MFT), never the binaries on the suspect machine. So the THOR folder
+        is pushed as one archive, unpacked in a temporary folder, run there,
+        its log fetched, and the folder removed, as for the collection.
+        """
+        settings = self.settings
+        if thor.suffix.lower() != ".exe":
+            raise StepFailure(
+                f"The remote host runs Windows, but {thor.name} is not the Windows "
+                f"build. Put the Windows THOR Lite folder (thor64-lite.exe, licence, "
+                f"signatures) in {settings.thor_dir}.")
+        transport = self._remote_transport()
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in settings.case_name)
+        workdir = f"C:\\Windows\\Temp\\Kage-{safe}-thor"
+        remote_log = f"{workdir}\\thor-lite.log"
+        log_path = settings.output_dir / "thor-lite.log"
+        settings.output_dir.mkdir(parents=True, exist_ok=True)
+        scope = [s.strip() for s in settings.yara_path.split(";") if s.strip()] \
+            or list(self.REMOTE_YARA_SCOPE)
+        ps = lambda script: ["powershell", "-NoProfile", "-Command", script]  # noqa: E731
+        q = remote_module.ps_quote
+        try:
+            hello = await self._remote_hello(transport)
+            self.log(f"Scanner: THOR Lite, run on {hello.get('hostname')} over "
+                     f"{transport.label}.", level="ok", step="yara")
+            self.log(f"Scope on the remote host: {'; '.join(scope)}", step="yara")
+
+            bundle = settings.output_dir / "thor-push.zip"
+            self.log(f"Packing {thor.parent} to push it…", step="yara")
+            await asyncio.to_thread(_zip_folder, thor.parent, bundle)
+            await asyncio.to_thread(transport.run, ps(
+                f"New-Item -ItemType Directory -Force -Path {q(workdir)} | Out-Null"), 60)
+            self.log(f"Pushing THOR Lite ({human_size(bundle.stat().st_size)}) to {workdir}…",
+                     step="yara")
+            await asyncio.to_thread(transport.put, bundle, f"{workdir}\\thor.zip")
+            bundle.unlink(missing_ok=True)
+            await asyncio.to_thread(transport.run, ps(
+                f"Expand-Archive -LiteralPath {q(workdir + chr(92) + 'thor.zip')} "
+                f"-DestinationPath {q(workdir)} -Force"), 600)
+
+            extra = [a for a in settings.thor_args.split() if a]
+            if not any(a in ("-p", "--path") for a in extra):
+                for folder in scope:
+                    extra += ["-p", folder]
+            limit = settings.thor_timeout_min * 60 if settings.thor_timeout_min else 6 * 3600
+            self.log("THOR is running on the remote host; its verdicts arrive when the "
+                     "scan ends.", step="yara")
+            code, output = await asyncio.to_thread(
+                transport.run, [f"{workdir}\\{thor.name}", *extra, "--logfile", remote_log], limit)
+            for line in output.splitlines()[-20:]:
+                if line.strip():
+                    self.log(line.rstrip(), level="out", step="yara")
+            await asyncio.to_thread(transport.get, remote_log, log_path)
+        except remote_module.RemoteError as exc:
+            raise StepFailure(str(exc)) from exc
+        finally:
+            try:
+                await asyncio.to_thread(transport.run, ps(
+                    f"Remove-Item -Recurse -Force -LiteralPath {q(workdir)} "
+                    "-ErrorAction SilentlyContinue"), 120)
+                self.log(f"Removed {workdir} from the remote host.", step="yara")
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"Could not remove {workdir} on the remote host: {exc}",
+                         level="warn", step="yara")
+            transport.close()
+
+        self.thor = timeline_module.parse_thor_log(log_path)
+        for entry in self.thor["entries"]:
+            if entry["raw_level"] == "alert":
+                self.log(f"⚑ {entry['message'][:120]}"
+                         + (f" — {entry['file']}" if entry["file"] else ""),
+                         level="error", step="yara")
+            self.bus.emit("yara", alert=entry, total=len(self.thor["entries"]))
+        if code not in (0, 1):
+            self.log(f"THOR finished — {explain_exit(code)}.", level="warn", step="yara")
+        self.steps["yara"].artifacts = [log_path.name]
+        self._merge_yara_iocs()
+        self.log(f"{len(self.thor['alerts'])} alert(s), {self.thor['warnings']} warning(s), "
+                 f"{self.thor['notices']} notice(s) — {len(self.thor['entries'])} verdict(s) "
+                 f"in total.", level="ok", step="yara")
+        return f"{len(self.thor['alerts'])} alert(s) on {hello.get('hostname')}"
 
     def _scan_target(self) -> Path:
         """Scan scope: the one requested, otherwise the collected artefacts."""
@@ -1798,6 +1940,7 @@ class Case:
         self.image = None
         self._image_target = None
         self.remote = None
+        self.logs_origin = None
         self.started_at = self.finished_at = None
         self.bus.clear_history()
 

@@ -111,6 +111,15 @@ AUDITPOL = "\n".join([
     f"{HOSTNAME},System,Credential Validation,{{0CCE923F-69AE-11D9-BED3-505054503030}},No Auditing,",
 ])
 
+# THOR Lite's text log, as written on the host (one alert, one warning).
+THOR_LOG = "\n".join([
+    "Dec 09 10:00:01 WS-FINANCE-07 THOR: Info: MODULE: Startup MESSAGE: Thor Version: 10.7.29",
+    "Dec 09 10:03:12 WS-FINANCE-07 THOR: Alert: MODULE: Filescan MESSAGE: YARA rule HKTL_Mimikatz "
+    "FILE: C:\\Tools\\mimi.exe SHA256: " + "a" * 64 + " SCORE: 100",
+    "Dec 09 10:04:40 WS-FINANCE-07 THOR: Warning: MODULE: Filescan MESSAGE: Suspicious file name "
+    "FILE: C:\\Users\\Public\\update.exe SHA256: " + "b" * 64,
+])
+
 OSINFO = json.dumps({"install": 1735689600, "boot": 1795161731, "build": "10.0.19045",
                      "release": "22H2", "timezone": "W. Europe Standard Time"})
 
@@ -131,7 +140,7 @@ def build_profile(destination: Path, logs: Path | None = None, hostname: str = H
     outputs = {"systeminfo.txt": SYSTEMINFO.replace(HOSTNAME, hostname),
                "tasklist.txt": TASKLIST, "netstat.txt": NETSTAT,
                "users.json": USERS, "admins.json": ADMINS.replace(HOSTNAME, hostname),
-               "channels.json": CHANNELS, "osinfo.json": OSINFO, "auditpol.txt": AUDITPOL.replace(HOSTNAME, hostname)}
+               "channels.json": CHANNELS, "osinfo.json": OSINFO, "thor.log": THOR_LOG, "auditpol.txt": AUDITPOL.replace(HOSTNAME, hostname)}
     for name, text in outputs.items():
         (commands / name).write_text(text, encoding="utf-8")
     (destination / "host.json").write_text(json.dumps({
