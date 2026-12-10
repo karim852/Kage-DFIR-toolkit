@@ -1,3 +1,32 @@
+## 2.0.1 — remote triage fixes
+
+Remote triage could read things from your own workstation instead of the
+remote host. Fixed:
+
+- **Logs from the right place.** After a CyLR or remote collection, the
+  timeline reads only the event logs from the archive fetched in this run.
+  The search no longer falls back to the whole workspace, where an older case
+  folder or another host's `Logs` could be picked instead.
+- **No stale logs.** If you change the evidence source after a collection,
+  the timeline refuses the old logs and asks you to collect again.
+- **YARA on the remote host.** THOR Lite is pushed to the host, scans its own
+  disk (default `C:\Users; C:\ProgramData; C:\Windows\Temp; C:\PerfLogs`),
+  its log is fetched and the folder deleted. It used to run here, on the
+  fetched files only, and asked for admin rights here.
+- **Clear messages.** The workspace step, the Defender step, the step hints
+  and `--check` say where each step runs. In remote mode, admin rights are
+  only needed on the remote host.
+
+**Tested over real WinRM.** CI now runs the whole remote chain against a
+Windows Server runner over a real WinRM session: real CyLR pushed and run,
+234 MB fetched and checked by SHA-256, real Hayabusa, evidence read from the
+fetched archive and never from the runner's own logs. With an explicit
+account and with the current Windows session.
+
+Scores and reports are the same as 2.0.0.
+
+---
+
 ## Why 2.0
 
 The risk score was recalibrated: a score from 2.0 does not mean the same as a
