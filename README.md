@@ -180,7 +180,7 @@ Or right-click **`launch.bat`** → *Run as administrator*, which handles the
 virtualenv, the install and opens the browser for you.
 
 ```
-Kage DFIR Toolkit 2.0.1
+Kage DFIR Toolkit 2.1.0
   code      C:\Kage\dfirconsole
   workspace C:\Kage
   open      http://127.0.0.1:8787
@@ -374,12 +374,16 @@ required: the Linux build does it too.
 
 | Format | Extensions |
 |---|---|
-| EnCase / EWF | `.E01`, `.Ex01`, `.S01` (point to the first segment; the others are found in the same folder) |
+| EnCase / EWF | `.E01`, `.S01` (point to the first segment; the others are found in the same folder). EnCase 7 `.Ex01` is not readable: export it as E01 |
 | VMware | `.vmdk` (plain and split) |
 | Hyper‑V / Azure | `.vhd`, `.vhdx` |
 | QEMU / KVM | `.qcow2` |
 | VirtualBox | `.vdi` |
 | Raw | `.dd`, `.raw`, `.img`, `.bin`, `.001` |
+
+E01 and S01 images are checked on the way in: missing segments, block checksums,
+and the acquisition MD5 (compared in full up to 4 GB). A problem is shown in the
+step, the log, the manifest and the report.
 
 ### Start on an image
 
@@ -674,7 +678,7 @@ at least as much as one read from a three-day-old log entry.
 A triage is only worth what the machine agreed to record.
 
 ```
-LOGGING & AUDIT — coverage 51/100 · partial coverage
+LOGGING & AUDIT — coverage 56/100 · partial coverage
 
 Blind spots: Sysmon · PowerShell (script blocks) · Process creation
              · Credential validation
@@ -691,8 +695,8 @@ Sixteen channels classified **active / empty / disabled / missing** — the
 distinction matters: an empty channel is one command away from fixed, a missing
 one needs a deployment. Thirteen `auditpol` subcategories read alongside.
 
-The coverage score sits next to the risk score. *Risk 80, coverage 51* means the
-verdict rests on half the available information — and the report says so.
+The coverage score sits next to the risk score. *Risk 80, coverage 56* means the
+verdict rests on about half the available information — and the report says so.
 
 ---
 
@@ -934,11 +938,12 @@ kage.exe --version                     print the version
 
 python preflight.py D:\CASE42          check another workspace
 
-python -m pytest tests/ -q             164 tests, disk images and remote hosts included
+python -m pytest tests/ -q             252 tests, disk images and remote hosts included
 python tests/ui_check.py               browser: full chain, reading pane
 python tests/ui_nav.py                 browser: navigation, counts, histogram
 python tests/ui_flood.py               browser: 6000 log lines at once
 python tests/ui_buttons.py             browser: every button, filter and export
+python tests/ui_regressions.py         browser: settings, second tab, YARA volume
 python tests/e2e_sources.py --hayabusa <dir> --logs <evtx dir> [--images <dir>]
                                        every source, real Hayabusa, same results
 python tests/winrm_e2e.py <host> <user> <password>   real WinRM: full remote chain against a lab host
@@ -1003,8 +1008,8 @@ Two GitHub Actions workflows live in `.github/workflows/`:
 Pushing a tag publishes a release with both files and `SHA256SUMS.txt`:
 
 ```bash
-git tag v2.0.1
-git push origin v2.0.1
+git tag v2.1.0
+git push origin v2.1.0
 ```
 
 To build locally:

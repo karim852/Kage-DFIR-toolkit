@@ -9,7 +9,7 @@ still be readable in ten years on an offline machine.
 from __future__ import annotations
 
 import html
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 LEVEL_LABEL = {"critical": "Critical", "high": "High", "medium": "Medium",
@@ -169,7 +169,8 @@ def _section(number: str, title: str, body: str) -> str:
 
 
 def _severity(score: int) -> str:
-    return "critical" if score >= 75 else "high" if score >= 45 else "medium" if score >= 20 else "clean"
+    # Same thresholds as the wording (TimelineReport.verdict_for).
+    return "critical" if score >= 70 else "high" if score >= 45 else "medium" if score >= 25 else "clean"
 
 
 def _steps_table(steps: list[dict]) -> str:
@@ -196,6 +197,12 @@ def _steps_table(steps: list[dict]) -> str:
     )
 
 
+def _more(total: int, limit: int, what: str) -> str:
+    """A table cut without a word reads as complete."""
+    return (f"<p class='none'>{total - limit} further {what} in the JSON export.</p>"
+            if total > limit else "")
+
+
 def _ioc_table(iocs: list[dict]) -> str:
     if not iocs:
         return '<p class="none">No indicator extracted.</p>'
@@ -213,7 +220,7 @@ def _ioc_table(iocs: list[dict]) -> str:
         if abuse and not abuse.get("error"):
             reputation.append(f"AbuseIPDB {abuse.get('score', 0)}% ({abuse.get('reports', 0)} reports)")
             if abuse.get("isp"):
-                reputation.append(f"{abuse.get('country') or '??'} · {_esc(abuse['isp'])}")
+                reputation.append(f"{_esc(abuse.get('country') or '??')} · {_esc(abuse['isp'])}")
         verdict = ioc.get("threat") or "unchecked"
         css = "vd-" + verdict.replace(" ", "")
         rows.append(
@@ -227,6 +234,7 @@ def _ioc_table(iocs: list[dict]) -> str:
         "<col style='width:7%'><col style='width:14%'><col></colgroup>"
         "<thead><tr><th>Type</th><th>Value</th><th>Hits</th><th>Verdict</th>"
         f"<th>Reputation</th></tr></thead><tbody>{''.join(rows)}</tbody></table>"
+        + _more(len(iocs), 120, "indicator(s)")
     )
 
 
@@ -256,6 +264,17 @@ def _findings_table(findings: list[dict], limit: int = 120) -> str:
     )
 
 
+def _excluded(report: dict) -> str:
+    """Alerts set aside as the triage's own noise, by name: the reader can
+    check that nothing of the incident hides behind a tool's file name."""
+    rules = report.get("self_noise_rules") or []
+    if not rules:
+        return ""
+    names = "; ".join(f"{_esc(name)} ({count})" for name, count in rules)
+    return (f"<p class='note'>{report.get('self_noise', 0)} event(s) attributed to the triage "
+            f"tooling and left out of the score: {names}.</p>")
+
+
 def _yara_lines(alerts: list) -> list[str]:
     """Detections are objects since streaming parsing was introduced."""
     lines = []
@@ -269,6 +288,8 @@ def _yara_lines(alerts: list) -> list[str]:
             lines.append(" — ".join(parts)[:300])
         else:
             lines.append(str(alert)[:300])
+    if len(alerts) > 40:
+        lines.append(f"{len(alerts) - 40} further detection(s) in the JSON export.")
     return lines
 
 
@@ -322,7 +343,7 @@ def _system_html(system: dict | None) -> str:
         "<col style='width:19%'><col style='width:12%'><col style='width:16%'><col>"
         "</colgroup><thead><tr><th>Proto</th><th>Local</th><th>Remote</th>"
         f"<th>State</th><th>Process</th><th>Observations</th></tr></thead>"
-        f"<tbody>{conn_rows}</tbody></table>"
+        f"<tbody>{conn_rows}</tbody></table>" + _more(len(flagged), 60, "flagged socket(s)")
     ) if flagged else '<p class="none">No socket flagged.</p>'
 
     roots = system.get("root_entries", [])
@@ -336,7 +357,7 @@ def _system_html(system: dict | None) -> str:
         "<table><colgroup><col style='width:28%'><col style='width:10%'>"
         "<col style='width:20%'><col></colgroup><thead><tr><th>Path</th>"
         f"<th>Type</th><th>Created</th><th>Observations</th></tr></thead>"
-        f"<tbody>{root_rows}</tbody></table>"
+        f"<tbody>{root_rows}</tbody></table>" + _more(len(roots), 40, "entry(ies)")
     ) if roots else '<p class="none">Nothing unusual at the root.</p>'
 
     network = system.get("network", {})
@@ -402,7 +423,8 @@ def _system_html(system: dict | None) -> str:
                "auditpol on a live host.</p>")
         )
 
-    return (identity
+    foreign = (f"<p class='note'>{_esc(system['foreign'])}</p>" if system.get("foreign") else "")
+    return (foreign + identity
             + ("<h3 class='sub'>Logging &amp; audit</h3>" + cov_html if cov_html else "")
             + "<h3 class='sub'>Local accounts</h3>" + users_table
             + "<h3 class='sub'>Network</h3>" + resume + conn_table
@@ -446,9 +468,12 @@ def _utc(value: str) -> str:
 def _evidence_label(settings, case) -> str:
     """Where the data came from: a reader weighs a live collection and a disk
     image acquired last month differently."""
-    if settings.demo_mode:
+    # What was collected, not what the settings say now: switching the source
+    # afterwards used to relabel evidence already in hand.
+    taken = getattr(case, "evidence", None) or {}
+    if taken.get("demo", settings.demo_mode):
         return "Demonstration data"
-    source = (settings.logs_source or "collector").lower()
+    source = taken.get("source") or (settings.logs_source or "collector").lower()
     if source == "remote":
         remote = getattr(case, "remote", None) or {}
         host = remote.get("hostname") or settings.remote_host or "remote host"
@@ -457,10 +482,16 @@ def _evidence_label(settings, case) -> str:
                 + (f" · archive SHA-256 {digest[:16]}…" if digest else ""))
     if source == "image":
         image = getattr(case, "image", None) or {}
-        name = Path(settings.image_path).name if settings.image_path else "disk image"
-        return f"Disk image · {name}" + (f" ({image['format']})" if image.get("format") else "")
+        path = image.get("path") or settings.image_path
+        name = Path(path).name if path else "disk image"
+        return (f"Disk image · {name}" + (f" ({image['format']})" if image.get("format") else "")
+                + (f" · INCOMPLETE: {'; '.join(image['missing'])}" if image.get("missing") else "")
+                + (f" · DAMAGED: {'; '.join(image['damage'])}" if image.get("damage") else "")
+                + (" · matches its acquisition MD5"
+                   if (image.get("acquisition") or {}).get("check") == "match" else ""))
+    folder = taken.get("logs_path") or settings.logs_path
     return {"live": "Live host · logs read in place",
-            "custom": f"Log folder · {settings.logs_path}"}.get(
+            "custom": f"Log folder · {folder}"}.get(
         source, "Live host · CyLR collection")
 
 
@@ -469,7 +500,8 @@ def render(settings, case) -> str:
     ai = case.ai or {}
     levels = report.get("levels", {})
     score = report.get("risk_score", 0)
-    severity = _severity(score)
+    # No event read is not a clean bill of health.
+    severity = _severity(score) if report.get("total") or score else "medium"
 
     logged = (report.get("computers") or [["—"]])[0][0]
     captured = ((case.system or {}).get("host") or {}).get("hostname") or ""
@@ -552,7 +584,7 @@ def render(settings, case) -> str:
     <div><dt>Host examined</dt><dd>{_esc(host)}</dd></div>
     <div><dt>Evidence</dt><dd>{_esc(evidence)}</dd></div>
     <div><dt>Window observed</dt><dd>{_esc(window)}</dd></div>
-    <div><dt>Issued on</dt><dd>{datetime.now().strftime("%Y-%m-%d %H:%M")}</dd></div>
+    <div><dt>Issued on</dt><dd>{datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")} UTC</dd></div>
   </dl>
 </header>
 
@@ -581,7 +613,7 @@ def render(settings, case) -> str:
 {_section("09", "Chain of custody",
           _steps_table([case.steps[s].public() for s in case.order]))}
 {_section("10", "Extracted indicators", _ioc_table(report.get("iocs", [])))}
-{_section("11", "Timeline alerts", _findings_table(report.get("findings", [])))}
+{_section("11", "Timeline alerts", _findings_table(report.get("findings", [])) + _excluded(report))}
 {_section("12", f"YARA scan ({scanner_name})", _bullets(_yara_lines(thor_alerts)))}
 {_section("13", "System context", _system_html(case.system))}
 

@@ -17,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,7 +94,10 @@ def check(condition: bool, message: str) -> None:
 
 
 def wait_run(page, timeout=180000) -> None:
-    page.wait_for_function("() => document.querySelector('#btnRun').disabled", timeout=15000)
+    try:
+        page.wait_for_function("() => document.querySelector('#btnRun').disabled", timeout=3000)
+    except PlaywrightTimeout:
+        pass   # one short step can start and end between two looks; the checks after it decide
     page.wait_for_function("() => !document.querySelector('#btnStop').disabled ||"
                            " !document.querySelector('#btnRun').disabled", timeout=15000)
     page.wait_for_function("() => document.querySelector('#btnStop').disabled", timeout=timeout)

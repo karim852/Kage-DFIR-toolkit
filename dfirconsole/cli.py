@@ -74,7 +74,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.remote_user and not args.remote:
         parser.error("--remote-user needs --remote HOST")
-    if args.remote and args.remote_user and not os.environ.get("KAGE_REMOTE_PASSWORD"):
+    from .config import read_keyfile
+
+    if (args.remote and args.remote_user and not os.environ.get("KAGE_REMOTE_PASSWORD")
+            and not read_keyfile().get("remote_password")):
         import getpass
 
         # Asked once, kept in memory for the session, never written.

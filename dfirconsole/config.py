@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -35,6 +36,10 @@ _KEY_ALIASES = {
     "remote_password": ("KAGE_REMOTE_PASSWORD",),
 }
 
+# Keys that an environment variable can supply on its own.
+ENV_KEYS = (("virustotal_key", "VT_API_KEY"), ("abuseipdb_key", "ABUSEIPDB_API_KEY"),
+            ("anthropic_key", "ANTHROPIC_API_KEY"))
+
 
 def read_keyfile(path: Path = KEYS_PATH) -> dict[str, str]:
     """Read a `KEY=value` file, .env style.
@@ -46,7 +51,9 @@ def read_keyfile(path: Path = KEYS_PATH) -> dict[str, str]:
     if not path.exists():
         return values
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        # utf-8-sig: Notepad and PowerShell 5 start the file with a byte-order
+        # mark, which hid the first key of the file.
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
         return values
 
@@ -68,6 +75,19 @@ def read_keyfile(path: Path = KEYS_PATH) -> dict[str, str]:
     return values
 
 IS_WINDOWS = platform.system() == "Windows"
+
+
+def slugify(name: str) -> str:
+    """A case name as one safe file name.
+
+    The case name builds the archive, manifest and extraction paths. "../x"
+    left the workspace, "A/B" broke the collection, and "CON" is a device on
+    Windows.
+    """
+    slug = re.sub(r"[^\w.-]+", "_", name.strip()).strip("._")
+    if not slug or re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", slug):
+        slug = f"case_{slug}" if slug else "case"
+    return slug[:100]
 
 # Tools are resolved from their GitHub releases rather than a pinned URL, so a
 # new upstream version does not silently break the download. The pinned URL is
@@ -204,8 +224,10 @@ class Settings:
         data = {}
         if CONFIG_PATH.exists():
             try:
-                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            except (ValueError, OSError):
+                data = {}
+            if not isinstance(data, dict):
                 data = {}
         known = {f for f in cls.__dataclass_fields__}
         clean = {k: v for k, v in data.items() if k in known}
@@ -247,6 +269,11 @@ class Settings:
         for field in from_file:
             if field.endswith("_key") and data.get(field) == from_file[field]:
                 data[field] = ""
+        # Same for a key that only exists in the environment: it was put there
+        # precisely to stay off the disk.
+        for field, env_name in ENV_KEYS:
+            if data.get(field) and data[field] == os.environ.get(env_name):
+                data[field] = ""
         # An administrator password of another machine has no business in a
         # plain JSON file next to the executable.
         data.pop("remote_password", None)
@@ -273,9 +300,7 @@ class Settings:
         does not work."""
         from_file = read_keyfile()
         origins: dict[str, str] = {}
-        for field, env_name in (("virustotal_key", "VT_API_KEY"),
-                                ("abuseipdb_key", "ABUSEIPDB_API_KEY"),
-                                ("anthropic_key", "ANTHROPIC_API_KEY")):
+        for field, env_name in ENV_KEYS:
             value = getattr(self, field)
             if not value:
                 origins[field] = ""
@@ -332,6 +357,10 @@ class Settings:
         }
 
     # --- paths -----------------------------------------------------------
+    @property
+    def case_slug(self) -> str:
+        return slugify(self.case_name)
+
     @property
     def root(self) -> Path:
         return Path(self.workspace)

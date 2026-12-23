@@ -14,6 +14,7 @@ from contextlib import suppress
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -23,7 +24,7 @@ from pydantic import BaseModel, Field
 from .bus import EventBus
 from . import APP_FULL_NAME, __version__
 from . import report as report_module
-from .config import APP_DIR, Settings
+from .config import APP_DIR, Settings, default_workspace
 from .pipeline import Case
 
 WEB_DIR = APP_DIR / "web"
@@ -42,6 +43,14 @@ def _attach_logfile() -> None:
 _attach_logfile()
 
 app = FastAPI(title="Kage DFIR Toolkit", docs_url=None, redoc_url=None)
+
+
+def attachment(filename: str) -> dict[str, str]:
+    """Download header for any case name. Header values are Latin-1: a case
+    named in Arabic or Japanese answered with an error 500."""
+    plain = "".join(c if c.isascii() and (c.isalnum() or c in "-_.") else "_" for c in filename)
+    return {"Content-Disposition":
+            f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(filename, safe='')}"}
 
 
 class RunRequest(BaseModel):
@@ -114,6 +123,11 @@ async def backlog() -> JSONResponse:
     return JSONResponse({"events": bus.backlog()})
 
 
+# What a run is reading from and writing to: changing it halfway mixed two
+# cases in one report.
+FIXED_DURING_A_RUN = ("workspace", "case_name", "demo_mode", "logs_source", "logs_path",
+                      "image_path", "remote_host")
+
 LOG_SOURCES = ("collector", "remote", "image", "live", "custom")
 
 
@@ -133,13 +147,20 @@ async def update_settings(payload: SettingsRequest) -> JSONResponse:
         changes.pop("remote_password", None)
     if "remote_host" in changes:
         changes["remote_host"] = changes["remote_host"].strip().strip("\\/")
+    if "workspace" in changes and not changes["workspace"].strip():
+        changes["workspace"] = default_workspace()   # empty = the launch folder
+    if case.running:
+        moved = [k for k in FIXED_DURING_A_RUN if k in changes and changes[k] != getattr(settings, k)]
+        if moved:
+            raise HTTPException(status_code=409, detail=f"{', '.join(moved)} cannot change during "
+                                                        "a run. Stop it or wait for the end.")
     for key, value in changes.items():
         setattr(settings, key, value)
     settings.save()
     # Step descriptions follow the evidence source; push them so the chain
     # on the left changes as soon as the source does.
     case._refresh_step_hints()
-    for step_id in ("tools", "collect", "system"):
+    for step_id in ("defender", "tools", "collect", "system", "yara"):
         bus.emit("step", step=case.steps[step_id].public())
     if {"case_name", "workspace"} & changes.keys():
         _attach_logfile()
@@ -209,11 +230,11 @@ async def console_log() -> Response:
         name = path.name if path is not None else "console.log"
         return Response(content="No log line recorded yet for this case.\n",
                         media_type="text/plain; charset=utf-8",
-                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+                        headers=attachment(name))
     return Response(
         content=path.read_text(encoding="utf-8", errors="replace"),
         media_type="text/plain; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{path.name}"'},
+        headers=attachment(path.name),
     )
 
 
@@ -221,6 +242,7 @@ async def console_log() -> Response:
 async def report_json() -> Response:
     if not case.report:
         raise HTTPException(status_code=404, detail="No report available.")
+    taken = case.evidence or {}
     body = json.dumps(
         {
             "tool": f"{APP_FULL_NAME} {__version__}",
@@ -228,7 +250,8 @@ async def report_json() -> Response:
             "analyst": settings.analyst,
             "generated": datetime.now(timezone.utc).isoformat(),
             "evidence": {
-                "source": "demo" if settings.demo_mode else settings.logs_source,
+                "source": ("demo" if taken.get("demo", settings.demo_mode)
+                           else taken.get("source") or settings.logs_source),
                 "image": case.image,
                 "remote": case.remote,
                 "logs_dir": str(case.logs_dir) if case.logs_dir else None,
@@ -241,10 +264,9 @@ async def report_json() -> Response:
         },
         ensure_ascii=False, indent=2,
     )
-    filename = f"{settings.case_name}-report.json"
     return Response(
         content=body, media_type="application/json",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers=attachment(f"{settings.case_slug}-report.json"),
     )
 
 
@@ -308,7 +330,9 @@ def serve(args) -> None:
         settings.logs_source = "remote"
         settings.remote_host = args.remote
         settings.remote_user = args.remote_user or ""
-        settings.remote_password = os.environ.get("KAGE_REMOTE_PASSWORD", "")
+        # apikeys.env may hold it too: an unset variable must not erase that.
+        settings.remote_password = (os.environ.get("KAGE_REMOTE_PASSWORD")
+                                    or settings.remote_password)
         settings.demo_mode = False
         case._refresh_step_hints()
 
