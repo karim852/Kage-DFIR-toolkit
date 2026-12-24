@@ -161,6 +161,15 @@ function setLink(cls, label) {
 // than shown twice.
 let lastSeq = 0;
 
+// A scan sends thousands of verdicts: redraw the table once per frame, not
+// once per verdict (1,500 of them used to block the page for seconds).
+const queued = new Set();
+function soon(render) {
+  if (queued.has(render)) return;
+  queued.add(render);
+  requestAnimationFrame(() => { queued.delete(render); render(); });
+}
+
 function handle(event) {
   if (event.kind !== "hello" && event.seq != null) {
     if (event.seq <= lastSeq) return;
@@ -193,7 +202,7 @@ function handle(event) {
       break;
     case "yara":
       state.yara.push(event.alert);
-      renderYara();
+      soon(renderYara);
       break;
     case "ai":
       state.ai = event.ai;
@@ -224,11 +233,12 @@ function applySnapshot(snap) {
   if (!snap) return;
   state.steps = snap.steps || [];
   state.report = snap.report;
-  if (snap.thor) {
-    state.yara = Array.isArray(snap.thor.entries) && snap.thor.entries.length
+  // The server is the only source of truth: keeping the old value when it has
+  // none left the previous case's system and YARA pages in a second tab.
+  state.yara = !snap.thor ? []
+    : Array.isArray(snap.thor.entries) && snap.thor.entries.length
       ? snap.thor.entries : (snap.thor.alerts || []);
-  }
-  state.system = snap.system || state.system;
+  state.system = snap.system || null;
   state.ai = snap.ai;
   state.running = !!snap.running;
   state.startedAt = snap.started_at ? snap.started_at * 1000 : null;
@@ -276,7 +286,7 @@ function showSourceFields() {
   });
 }
 
-function applySettings(settings) {
+function applySettings(settings, force = false) {
   if (!settings) return;
   $("#caseName").textContent = settings.case_name || "NO REFERENCE";
   $("#wsLabel").textContent = settings.workspace || "—";
@@ -289,6 +299,10 @@ function applySettings(settings) {
       : settings.logs_source === "remote"
         ? `remote · ${settings.remote_host || "no host set"}`
         : `live run · ${settings.platform}`;
+
+  // Every end of a run sends the settings again. With the drawer open, that
+  // erased what was being typed.
+  if (!$("#drawer").hidden && !force) return;
 
   $("#setWorkspace").value = settings.workspace || "";
   $("#setCase").value = settings.case_name || "";
@@ -359,6 +373,8 @@ function mergeStep(step) {
   const index = state.steps.findIndex((s) => s.id === step.id);
   if (index === -1) state.steps.push(step);
   else state.steps[index] = step;
+  // A new scan starts from an empty table, not after the previous one.
+  if (step.id === "yara" && step.status === "running") { state.yara = []; soon(renderYara); }
   renderChain();
   if (step.id === "collect" && !state.report) renderReport();
   if (step.id === "analyse" && step.status === "done") fetchState();
@@ -631,7 +647,7 @@ function renderReport() {
   const arc = $("#gaugeArc");
   arc.style.strokeDashoffset = 327 - (327 * score) / 100;
 
-  const severity = score >= 75 ? "critical" : score >= 45 ? "high" : score >= 20 ? "medium" : "clean";
+  const severity = score >= 70 ? "critical" : score >= 45 ? "high" : score >= 25 || !report.total ? "medium" : "clean";
   const colour = { critical: "--crit", high: "--high", medium: "--med", clean: "--ok" }[severity];
   arc.style.stroke = `var(${colour})`;
   verdict.className = `verdict sev-${severity}`;
@@ -743,8 +759,11 @@ function drawSpark(activity, highlight = null) {
    of the selected family when exactly one is active. */
 function spark_highlight(rows) {
   if (state.route !== "/alerts" || !state.report) return null;
+  // Buckets are 10 minutes, an hour, a day or a month wide depending on how
+  // far back the logs go: their own length says which.
+  const width = ((state.report.activity || [])[0] || [""])[0].length || 15;
   const buckets = new Set(
-    rows.map((f) => (f.timestamp || "").slice(0, 15)).filter(Boolean)
+    rows.map((f) => (f.timestamp || "").slice(0, width)).filter(Boolean)
   );
   const selected = [...state.cats];
   const colour = selected.length === 1 ? CAT_COLOUR[selected[0]] : "var(--brass)";
@@ -919,7 +938,7 @@ function patchIoc(ioc) {
     (i) => i.type === ioc.type && i.value === ioc.value
   );
   if (target) Object.assign(target, ioc);
-  renderIocs();
+  soon(renderIocs);
 }
 
 function renderIocs() {
@@ -1044,6 +1063,7 @@ function renderYara() {
   const body = $("#yaraTable").tBodies[0];
   body.innerHTML = "";
 
+  if (rows.length > 600) $("#yaraCount").textContent += " — showing the first 600";
   rows.slice(0, 600).forEach((alert, index) => {
     const tr = document.createElement("tr");
     tr.className = "clickable";
@@ -1073,6 +1093,14 @@ function renderSystem() {
   box.innerHTML = "";
   updateHostLabel();
   if (!system) return;
+
+  if (system.foreign) {
+    const note = document.createElement("p");
+    note.className = "covgap";
+    note.style.gridColumn = "1 / -1";
+    note.textContent = system.foreign;
+    box.append(note);
+  }
 
   // -- machine identity
   const host = system.host || {};
@@ -1577,7 +1605,7 @@ function renderAi() {
     ai.key_findings.forEach((item) => {
       const li = document.createElement("li");
       const strong = document.createElement("strong");
-      strong.textContent = item.title || "";
+      strong.textContent = typeof item === "string" ? item : item.title || "";
       li.append(strong, document.createTextNode(item.why ? ` — ${item.why}` : ""));
       ul.append(li);
     });
@@ -1589,13 +1617,16 @@ function renderAi() {
     ai.iocs_to_block.forEach((item) => {
       const li = document.createElement("li");
       const code = document.createElement("strong");
-      code.textContent = item.value || "";
-      li.append(code, document.createTextNode(` (${item.type || "?"}) — ${item.reason || ""}`));
+      code.textContent = typeof item === "string" ? item : item.value || "";
+      li.append(code, document.createTextNode(typeof item === "string" ? ""
+        : ` (${item.type || "?"})${item.reason ? ` — ${item.reason}` : ""}`));
       ul.append(li);
     });
     box.append(section("Block immediately", ul));
   }
 
+  // What could not be seen weighs on every line above; it was only in the report.
+  if (ai.evidence_gaps?.length) box.append(section("Evidence gaps", list(ai.evidence_gaps, "ul")));
   if (ai.containment?.length) box.append(section("Immediate containment", list(ai.containment, "ol")));
   if (ai.next_steps?.length) box.append(section("Next steps", list(ai.next_steps, "ol")));
   if (ai.false_positive_risk) {
@@ -1667,7 +1698,21 @@ $("#btnSettings").addEventListener("click", () => {
   $("#btnSettings").setAttribute("aria-expanded", String(!drawer.hidden));
 });
 
-$("#setLogsSource").addEventListener("change", showSourceFields);
+// Choosing real evidence with the demo box still ticked (the default on Linux)
+// ran the demo and showed its made-up intrusion. Going back to the default
+// source puts the box back as it was.
+let demoBefore = null;
+$("#setLogsSource").addEventListener("change", () => {
+  showSourceFields();
+  const box = $("#setDemo");
+  if ($("#setLogsSource").value !== "collector") {
+    demoBefore ??= box.checked;
+    box.checked = false;
+  } else if (demoBefore !== null) {
+    box.checked = demoBefore;
+    demoBefore = null;
+  }
+});
 
 // Saves first (the test uses the saved settings), then asks the host who it is.
 $("#btnRemoteTest").addEventListener("click", async () => {
@@ -1740,7 +1785,7 @@ $("#btnSaveSettings").addEventListener("click", async () => {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
   });
   if (response.ok) {
-    applySettings(await response.json());
+    applySettings(await response.json(), true);
     Object.values(secrets).forEach((sel) => { $(sel).value = ""; });
     $("#settingsError").hidden = true;
     $("#drawer").hidden = true;

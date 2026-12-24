@@ -82,6 +82,176 @@ def test_converted_images_open(tmp_path: Path, fmt: str) -> None:
     assert image.describe_host(image.open_image(disk), disk)["hostname"] == "WS-FINANCE-07"
 
 
+needs_ewf = pytest.mark.skipif(shutil.which("ewfacquire") is None, reason="ewfacquire not installed")
+
+
+@pytest.fixture(scope="module")
+def raw_disk(tmp_path_factory, e01_target) -> Path:
+    disk, raw = e01_target.disks[0], tmp_path_factory.mktemp("raw") / "disk.raw"
+    disk.seek(0)
+    with open(raw, "wb") as handle:
+        while chunk := disk.read(4 * 1024 * 1024):
+            handle.write(chunk)
+    return raw
+
+
+def _split(raw: Path, folder: Path, size: int = 10 * 1024 * 1024) -> Path:
+    data = raw.read_bytes()
+    for index in range(0, len(data), size):
+        (folder / f"PC.{index // size + 1:03d}").write_bytes(data[index:index + size])
+    return folder / "PC.001"
+
+
+def _acquire(raw: Path, target: Path, fmt: str, *options: str) -> None:
+    subprocess.run(["ewfacquire", "-u", "-q", "-t", str(target), "-f", fmt, "-C", "C", "-D", "D",
+                    "-E", "1", "-e", "K", "-N", "N", *options, str(raw)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _hostname(path: Path) -> str:
+    return image.describe_host(image.open_image(path), path)["hostname"]
+
+
+def test_split_raw_image(tmp_path: Path, raw_disk: Path) -> None:
+    first = _split(raw_disk, tmp_path)
+    assert _hostname(first) == "WS-FINANCE-07"
+    assert len(image.image_fingerprint(first)["segments"]) > 3
+    assert image.image_fingerprint(first)["missing"] == []
+    assert image.describe_format(tmp_path / "PC.002") == "raw (split)"
+
+
+@needs_ewf
+@pytest.mark.parametrize("options", [("-c", "deflate:fast"), ("-c", "deflate:none"),
+                                     ("-c", "deflate:none", "-S", "8MiB")],
+                         ids=["compressed", "plain", "several segments"])
+def test_smart_images_open(tmp_path: Path, raw_disk: Path, options: tuple) -> None:
+    """The README listed .S01, but the library could not open one."""
+    _acquire(raw_disk, tmp_path / "PC", "smart", *options)
+    path = tmp_path / "PC.s01"
+    assert _hostname(path) == "WS-FINANCE-07"
+    assert image.find_gaps(path) == []
+
+
+@needs_ewf
+def test_missing_segments_are_reported(tmp_path: Path, raw_disk: Path) -> None:
+    """With the last one gone, the chain ended in green on part of the logs."""
+    _acquire(raw_disk, tmp_path / "PC", "encase6", "-c", "deflate:none", "-S", "8MiB")
+    first = tmp_path / "PC.E01"
+    segments = image.segment_files(first)
+    assert len(segments) > 3 and image.find_gaps(first) == []
+    (tmp_path / "PC.exe").write_bytes(b"MZ")        # same shape, not a segment
+    (tmp_path / "PC.txt").write_text("notes")
+    assert image.segment_files(first) == segments
+    segments[-1].rename(tmp_path / "last")
+    assert "continues after" in image.find_gaps(first)[0]
+    segments[1].rename(tmp_path / "second")
+    assert "segment(s) 2 missing" in image.find_gaps(first)[0]
+
+
+def test_a_cut_image_is_reported(tmp_path: Path, raw_disk: Path) -> None:
+    first = _split(raw_disk, tmp_path)
+    last = image.segment_files(first)[-1]
+    last.unlink()
+    (tmp_path / "PC.003").unlink()
+    assert ".003 missing" in image.find_gaps(first)[0]
+    short = tmp_path / "short.raw"
+    short.write_bytes(raw_disk.read_bytes()[:30 * 1024 * 1024])
+    target = image.open_image(short)
+    assert "partition ends at" in image.disk_shortfall(target)
+    assert image.disk_shortfall(image.open_image(raw_disk)) == ""
+
+
+def test_incomplete_image_is_said_everywhere(image_case, monkeypatch) -> None:
+    from dfirconsole import report, timeline
+
+    monkeypatch.setattr(image, "find_gaps", lambda _p: ["segment(s) 3 missing out of at least 6"])
+    case = image_case()
+    asyncio.run(case.run(["collect"]))
+    assert case.steps["collect"].status == "done"
+    assert case.steps["collect"].message.startswith("INCOMPLETE IMAGE")
+    case.report = timeline.TimelineReport().to_dict()
+    assert "INCOMPLETE: segment(s) 3 missing" in report.render(case.settings, case)
+
+
+def test_unreadable_files_get_a_clear_message(tmp_path: Path) -> None:
+    for name, content, expected in (("a.raw", b"", "is empty"),
+                                    ("b.Ex01", b"EVF2\r\n\x81\0" + b"\0" * 600, "Export it as E01"),
+                                    ("c.E01", b"hello" * 200, "not a valid image")):
+        (tmp_path / name).write_bytes(content)
+        with pytest.raises(image.ImageError, match=expected):
+            image.open_image(tmp_path / name)
+
+
+@pytest.mark.skipif(shutil.which("qemu-img") is None, reason="qemu-img not installed")
+@pytest.mark.parametrize("fmt, name, options", [
+    ("qcow2", "zstd.qcow2", ["-c", "-o", "compression_type=zstd"]), ("qcow2", "zlib.qcow2", ["-c"]),
+    ("vpc", "fixed.vhd", ["-o", "subformat=fixed"]), ("vhdx", "fixed.vhdx", ["-o", "subformat=fixed"]),
+    ("vmdk", "flat.vmdk", ["-o", "subformat=monolithicFlat"]),
+    ("vmdk", "split.vmdk", ["-o", "subformat=twoGbMaxExtentSparse"])])
+def test_variants_of_each_format(tmp_path: Path, raw_disk: Path, fmt: str, name: str, options: list) -> None:
+    subprocess.run(["qemu-img", "convert", "-q", "-f", "raw", "-O", fmt, *options,
+                    str(raw_disk), str(tmp_path / name)], check=True)
+    assert _hostname(tmp_path / name) == "WS-FINANCE-07"
+
+
+def test_a_sound_image_matches_its_acquisition_md5(image_case) -> None:
+    from dfirconsole import report
+
+    case = image_case()
+    asyncio.run(case.run(["collect"]))
+    assert case.image["acquisition"]["check"] == "match"
+    assert case.image["damage"] == []
+    assert "matches its acquisition MD5" in report._evidence_label(case.settings, case)
+
+
+def test_a_damaged_image_is_said_and_still_read(tmp_path: Path, image_case) -> None:
+    """Flipped bytes ended in green, with events missing and not a word."""
+    data = bytearray(E01.read_bytes())
+    middle = len(data) // 2
+    data[middle:middle + 64] = bytes(b ^ 0xFF for b in data[middle:middle + 64])
+    broken = tmp_path / "PC.E01"
+    broken.write_bytes(data)
+    case = image_case(broken)
+    asyncio.run(case.run(["collect"]))
+    assert case.steps["collect"].status == "done"
+    assert case.steps["collect"].message.startswith("DAMAGED IMAGE")
+    assert "MD5" in case.image["damage"][0]
+
+
+@needs_ewf
+def test_block_checksums_are_compared(tmp_path: Path, raw_disk: Path) -> None:
+    """Uncompressed blocks decompress from nothing: only the checksum tells."""
+    _acquire(raw_disk, tmp_path / "PC", "encase6", "-c", "deflate:none")
+    path = tmp_path / "PC.E01"
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    path.write_bytes(data)
+    target = image.open_image(path)
+    assert image.acquisition_check(target, path)["check"] == "MISMATCH"
+    assert image.damaged_blocks(target) == 1
+
+
+def test_files_beside_the_image_are_left_alone(tmp_path: Path) -> None:
+    """On Windows, PC.txt next to PC.E01 was read as one more segment."""
+    shutil.copy(E01, tmp_path / "PC.E01")
+    for name in ("PC.TXT", "PC.LOG", "PC.EXE"):
+        (tmp_path / name).write_text("not a segment")
+    assert _hostname(tmp_path / "PC.E01") == "WS-FINANCE-07"
+
+
+@needs_ewf
+def test_more_than_99_segments(tmp_path: Path, raw_disk: Path) -> None:
+    raw = tmp_path / "big.raw"
+    with open(raw, "wb") as handle:
+        handle.write(raw_disk.read_bytes())
+        handle.truncate(110 * 1024 * 1024)
+    _acquire(raw, tmp_path / "PC", "encase6", "-c", "deflate:none", "-S", "1MiB")
+    assert (tmp_path / "PC.EAA").exists()
+    assert _hostname(tmp_path / "PC.EAA") == "WS-FINANCE-07", "any segment opens the set"
+    assert image.describe_format(tmp_path / "PC.EAA") == "EnCase (EWF)"
+    assert image.find_gaps(tmp_path / "PC.E01") == []
+
+
 def test_missing_image_is_a_clear_error(tmp_path: Path) -> None:
     with pytest.raises(image.ImageError, match="Image not found"):
         image.open_image(tmp_path / "nope.E01")

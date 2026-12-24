@@ -15,6 +15,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
+# Python stops at 128 KB per field by default, and one long script block then
+# ended the whole analysis.
+csv.field_size_limit(64 * 1024 * 1024)
+
 LEVELS = ["critical", "high", "medium", "low", "informational"]
 LEVEL_WEIGHT = {"critical": 40, "high": 15, "medium": 4, "low": 1, "informational": 0}
 
@@ -170,6 +174,11 @@ def is_self_noise(text: str) -> bool:
     return bool(SELF_NOISE.search(text))
 
 
+def plain(text: str) -> str:
+    """Console text without its colour codes."""
+    return re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text)
+
+
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z]", "", (name or "").lower())
 
@@ -239,6 +248,7 @@ class TimelineReport:
         self.distinct_rules: dict[str, int] | None = None
         self.categories: Counter = Counter()
         self.self_noise = 0
+        self.self_noise_rules: Counter = Counter()
         self.findings: list[dict] = []
         self.iocs: dict[str, dict] = {}
         self.first_seen: str | None = None
@@ -280,6 +290,7 @@ class TimelineReport:
         # findings: they document the investigation, not the incident.
         if level != "informational" and is_self_noise(blob):
             self.self_noise += 1
+            self.self_noise_rules[rule] += 1
             return
 
         self.total += 1
@@ -314,13 +325,12 @@ class TimelineReport:
         for tactic in tactics:
             self.tactics[tactic] += 1
 
-        category = categorise(blob, get("event_id"))
-        # Counted over the alerts that actually reach the table, so a family
-        # badge never promises rows the analyst cannot find.
         if level in ("critical", "high", "medium"):
+            # Counted over the alerts that actually reach the table, so a family
+            # badge never promises rows the analyst cannot find. Only worked out
+            # for them: on the other rows it was two thirds of the reading time.
+            category = categorise(blob, get("event_id"))
             self.categories[category] += 1
-
-        if level in ("critical", "high", "medium"):
             self.findings.append({
                 "timestamp": timestamp,
                 "level": level,
@@ -494,8 +504,12 @@ class TimelineReport:
             return "Weak signals, no established compromise"
         return "Nothing conclusive"
 
+    NOTHING_READ = "Nothing to assess: the timeline holds no event"
+
     @property
     def verdict(self) -> str:
+        if not self.total:
+            return self.NOTHING_READ
         breakdown = self.score_breakdown()
         return self.verdict_for(breakdown["score"], breakdown["confidence"])
 
@@ -516,6 +530,19 @@ class TimelineReport:
             key=lambda i: (order.get(i["max_level"], 9), -i["count"]),
         )[:limit]
 
+    def activity(self, limit: int = 144) -> list[tuple[str, int]]:
+        """Event counts over the whole window: per 10 minutes, or per hour, day
+        or month when the logs reach further back. Keeping the last 144 slices
+        cut the start of any longer window, often the intrusion itself."""
+        grouped: Counter = self.hourly
+        for width in (15, 13, 10, 7, 4):   # …10 min, hour, day, month, year
+            grouped = Counter()
+            for bucket, count in self.hourly.items():
+                grouped[bucket[:width]] += count
+            if len(grouped) <= limit:
+                break
+        return sorted(grouped.items())
+
     def to_dict(self) -> dict:
         return {
             "total": self.total,
@@ -525,6 +552,8 @@ class TimelineReport:
             "verdict": self.verdict,
             "score_breakdown": self.score_breakdown(),
             "self_noise": self.self_noise,
+            # Named, not only counted: an intruder can call a tool hayabusa.exe.
+            "self_noise_rules": self.self_noise_rules.most_common(20),
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
             "top_rules": self.rules.most_common(15),
@@ -536,7 +565,7 @@ class TimelineReport:
                 {"id": cid, "label": label, "count": self.categories.get(cid, 0)}
                 for cid, label in CATEGORIES
             ],
-            "activity": sorted(self.hourly.items())[-144:],
+            "activity": self.activity(),
             "findings": self.top_findings(),
             "iocs": self.ranked_iocs(),
             "errors": self.errors,
@@ -557,14 +586,17 @@ def analyse_csv(path: Path, max_rows: int = 500_000) -> TimelineReport:
                 "Unrecognised Hayabusa columns — check the profile used for the timeline."
             )
             return report
-        for index, row in enumerate(reader):
-            if index >= max_rows:
-                report.errors.append(f"Reading truncated at {max_rows} rows.")
-                break
-            try:
-                report.ingest(row, cols)
-            except Exception as exc:  # one malformed row must not stop the run
-                report.errors.append(f"Row {index + 2} skipped: {exc}")
+        try:
+            for index, row in enumerate(reader):
+                if index >= max_rows:
+                    report.errors.append(f"Reading truncated at {max_rows} rows.")
+                    break
+                try:
+                    report.ingest(row, cols)
+                except Exception as exc:  # one malformed row must not stop the run
+                    report.errors.append(f"Row {index + 2} skipped: {exc}")
+        except csv.Error as exc:
+            report.errors.append(f"Reading stopped at line {reader.line_num}: {exc}")
     return report
 
 

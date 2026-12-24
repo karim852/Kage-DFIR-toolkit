@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 from collections import deque
 from datetime import datetime
@@ -30,6 +31,8 @@ class EventBus:
         self._seq = 0
         self._logfile: Path | None = None
         self._header = ""
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
 
     # -- on-disk log -------------------------------------------------------
     def attach_file(self, path: Path) -> None:
@@ -63,6 +66,10 @@ class EventBus:
 
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass   # subscribed outside a loop (tests): delivered in place
         self._subscribers.add(queue)
         return queue
 
@@ -78,10 +85,25 @@ class EventBus:
         return list(self._history)
 
     def emit(self, kind: str, **payload: Any) -> dict:
-        self._seq += 1
-        event = {"seq": self._seq, "kind": kind, "ts": time.time(), **payload}
-        if kind in ("log", "step"):
-            self._history.append(event)
+        with self._lock:
+            self._seq += 1
+            event = {"seq": self._seq, "kind": kind, "ts": time.time(), **payload}
+            if kind in ("log", "step"):
+                self._history.append(event)
+        # Transfers and extractions report from worker threads. An asyncio
+        # queue filled from there does not wake the loop: the progress lines
+        # sat unseen until something else happened.
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if self._loop is not None and running is not self._loop and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._deliver, event)
+        else:
+            self._deliver(event)
+        return event
+
+    def _deliver(self, event: dict) -> None:
         for queue in list(self._subscribers):
             try:
                 queue.put_nowait(event)
@@ -94,7 +116,6 @@ class EventBus:
                 while not queue.empty():
                     queue.get_nowait()
                 queue.put_nowait({"kind": "resync", "seq": self._seq})
-        return event
 
     def log(self, message: str, level: str = "info", step: str | None = None,
             ui: bool = True) -> None:
@@ -103,6 +124,9 @@ class EventBus:
         stamp = datetime.now().strftime("%H:%M:%S")
         self._write(f"{stamp} [{level:5}] {step or '-':10} {message}")
         if ui:
+            # The file has the whole line; a megabyte of it helps nobody on screen.
+            if len(message) > 4000:
+                message = message[:4000] + " … (cut, whole line in the log file)"
             self.emit("log", message=message, level=level, step=step)
 
     def clear_history(self) -> None:

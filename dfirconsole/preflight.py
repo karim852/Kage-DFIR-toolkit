@@ -15,7 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .config import HAYABUSA_BIN, Settings
+from .config import Settings
 
 OK, WARN, BAD = "  [ok]   ", "  [!]    ", "  [X]    "
 problems: list[str] = []
@@ -124,12 +124,15 @@ def main(argv: list[str] | None = None) -> int:
                   blocking=False)
 
     print("\nTooling")
+    # The very search the steps use, so the check cannot disagree with the run.
+    from .bus import EventBus
+    from .pipeline import Case
+    finder = Case(settings, EventBus())
     if settings.logs_source in ("collector", "remote"):
-        cylr = next(iter(settings.cylr_dir.glob("CyLR*.exe")), None)
+        cylr = finder.find_cylr()
         check(cylr is not None, f"CyLR in {settings.cylr_dir}",
               "the \"Locate the tooling\" step downloads it", blocking=False)
-    hayabusa = next((f for pattern in (HAYABUSA_BIN, "hayabusa*.exe")
-                     for f in settings.hayabusa_dir.glob(pattern) if f.is_file()), None)
+    hayabusa = finder.find_hayabusa()
     check(hayabusa is not None, f"Hayabusa in {settings.hayabusa_dir}",
           "the \"Locate the tooling\" step downloads it", blocking=False)
 
@@ -142,17 +145,7 @@ def main(argv: list[str] | None = None) -> int:
           "the \"Update the Sigma rules\" step fetches them",
           blocking=False)
 
-    names = ("thor64-lite.exe", "thor-lite.exe")
-    roots = [settings.thor_dir, settings.tools_dir, settings.root,
-             Path(__file__).resolve().parent]
-    thor = next((root / name for root in roots for name in names
-                 if (root / name).exists()), None)
-    if thor is None:
-        for root in roots:
-            if root.exists():
-                thor = next((f for name in names for f in root.rglob(name)), None)
-                if thor:
-                    break
+    thor = finder.find_thor()
     check(thor is not None, f"THOR Lite{': ' + str(thor) if thor else ''}",
           "optional step — it will simply be skipped", blocking=False)
     if thor:

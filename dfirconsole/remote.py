@@ -34,6 +34,8 @@ import json
 import os
 import re
 import shutil
+import threading
+import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -43,10 +45,16 @@ SIMULATION_ENV = "KAGE_REMOTE_SIMULATION"
 PASSWORD_ENV = "KAGE_REMOTE_PASSWORD"
 CHUNK = 4 * 1024 * 1024
 RC_MARK = "__KAGE_RC__="
+LEFT_MARK = "__KAGE_LEFT__"
+GONE_MARK = "__KAGE_GONE__"
 
 
 class RemoteError(Exception):
     """A remote operation failed, with a message an analyst can act on."""
+
+
+class RemoteTimeout(RemoteError):
+    """One command outlived its time limit; the host itself may be fine."""
 
 
 def available() -> bool:
@@ -61,6 +69,25 @@ def available() -> bool:
 def ps_quote(text: str) -> str:
     """Single-quoted PowerShell literal."""
     return "'" + str(text).replace("'", "''") + "'"
+
+
+def cleanup_script(folder: str) -> str:
+    """Remove a working folder from the target, and say whether it is gone.
+
+    A program still running from it locks its files, so it is ended first.
+    Without the final check, a folder that could not be removed was logged,
+    and written in the manifest, as removed.
+    """
+    path = ps_quote(folder)
+    inside = ps_quote(folder.rstrip("\\") + "\\")
+    return ("Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+            f"Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.StartsWith({inside}, "
+            "[StringComparison]::OrdinalIgnoreCase) } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; "
+            "foreach ($try in 1..5) { "
+            f"Remove-Item -Recurse -Force -LiteralPath {path} -ErrorAction SilentlyContinue; "
+            f"if (-not (Test-Path -LiteralPath {path})) {{ break }}; Start-Sleep -Seconds 1 }}; "
+            f"if (Test-Path -LiteralPath {path}) {{ '{LEFT_MARK}' }} else {{ '{GONE_MARK}' }}")
 
 
 def as_powershell(argv: list[str]) -> str:
@@ -119,6 +146,24 @@ class WinRMTransport:
     label: str = "WinRM"
     _client: object = field(default=None, repr=False)
     _pool: object = field(default=None, repr=False)
+    _inflight: object = field(default=None, repr=False)
+
+    def _begin(self) -> object:
+        """Claim the connection for one operation.
+
+        After a time limit or the Stop button, the previous command may still
+        be waiting for its answer in its own thread. A WinRM session encrypts
+        messages in sequence: two threads on it break each other, and the
+        clean-up was the second one. It gets a connection of its own instead.
+        """
+        if self._inflight is not None:
+            self._client = self._pool = None
+        self._inflight = token = object()
+        return token
+
+    def _end(self, token: object) -> None:
+        if self._inflight is token:
+            self._inflight = None
 
     def _connect(self):
         if self._client is not None:
@@ -148,26 +193,48 @@ class WinRMTransport:
     def _explain(self, exc: Exception) -> RemoteError:
         text = f"{type(exc).__name__}: {exc}"
         low = text.lower()
-        if "401" in low or "credentials" in low or "logon failure" in low or "auth" in low:
+        # Certificate first: requests wraps it in "connection pool… max retries",
+        # which read as a closed port and sent people to their firewall.
+        if "certificate" in low or "sslerror" in low:
+            hint = "the HTTPS certificate was not trusted; check the name or use HTTP."
+        elif "401" in low or "credentials" in low or "logon failure" in low or "auth" in low:
             hint = ("the target refused the credentials. Use an administrator "
                     "account of that host, as DOMAIN\\user or .\\user for a local one.")
         elif "timed out" in low or "connection" in low or "max retries" in low:
             hint = ("no WinRM answer. On the target, as administrator: "
                     "Enable-PSRemoting -Force, and allow TCP 5985 (5986 for HTTPS) "
                     "from this workstation.")
-        elif "certificate" in low or "ssl" in low:
-            hint = "the HTTPS certificate was not trusted; check the name or use HTTP."
         else:
             hint = "see the detail above."
         return RemoteError(f"{self.host}: {hint} ({text[:300]})")
 
     def run(self, argv: list[str], timeout: float = 600) -> tuple[int, str]:
+        token = self._begin()
         client = self._connect()
         script = as_powershell(argv)
-        try:
-            output, streams, had_errors = client.execute_ps(script)
-        except Exception as exc:  # noqa: BLE001 — pypsrp/requests raise many types
-            raise self._explain(exc) from exc
+        # pypsrp waits for as long as the command runs. A collector stuck on the
+        # target used to hold the step for ever, and the scan's own time limit
+        # was ignored: wait on the side, and give up when the limit is reached.
+        # The clean-up then ends whatever still runs from the working folder.
+        box: dict = {}
+
+        def call() -> None:
+            try:
+                box["value"] = client.execute_ps(script)
+            except Exception as exc:  # noqa: BLE001 — pypsrp/requests raise many types
+                box["error"] = exc
+            finally:
+                self._end(token)
+
+        worker = threading.Thread(target=call, daemon=True)
+        worker.start()
+        worker.join(timeout or None)
+        if worker.is_alive():
+            raise RemoteTimeout(f"{self.host}: time limit reached, "
+                              f"{Path(argv[0]).name} still running after {timeout:.0f} s.")
+        if "error" in box:
+            raise self._explain(box["error"]) from box["error"]
+        output, streams, had_errors = box["value"]
         code, text = split_exit_code(output)
         if had_errors and not text.strip():
             errors = "\n".join(str(e) for e in getattr(streams, "error", [])[:5])
@@ -175,11 +242,14 @@ class WinRMTransport:
         return code, text
 
     def put(self, local: Path, remote: str) -> None:
+        token = self._begin()
         client = self._connect()
         try:
             client.copy(str(local), remote)
         except Exception as exc:  # noqa: BLE001
             raise self._explain(exc) from exc
+        finally:
+            self._end(token)
 
     def _pool_open(self):
         """One runspace pool reused for every chunk: a pool per chunk costs
@@ -194,43 +264,71 @@ class WinRMTransport:
             progress: Callable[[int, int], None] | None = None) -> None:
         """Chunked download. pypsrp's own fetch holds the whole file in memory
         as one base64 string, which a multi-GB collection does not survive."""
-        from pypsrp.powershell import PowerShell
-
-        size_code, size_text = self.run(
-            ["powershell", "-NoProfile", "-Command", f"(Get-Item -LiteralPath {ps_quote(remote)}).Length"])
+        # Asked for explicitly: ".Length" of a file that is not there is 0 in
+        # PowerShell, so a missing file came back as an empty one, without an
+        # error. A THOR scan that never ran then read as "0 alert(s)".
+        path = ps_quote(remote)
+        _, size_text = self.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"if (Test-Path -LiteralPath {path} -PathType Leaf) "
+             f"{{ (Get-Item -Force -LiteralPath {path}).Length }} else {{ -1 }}"], 120)
         try:
             total = int(size_text.strip().splitlines()[-1])
         except (ValueError, IndexError) as exc:
-            raise RemoteError(f"{remote} not found on {self.host}") from exc
+            raise RemoteError(f"size of {remote} on {self.host} unreadable: "
+                              f"{size_text[:200]}") from exc
+        if total < 0:
+            raise RemoteError(f"{remote} not found on {self.host}")
 
         local.parent.mkdir(parents=True, exist_ok=True)
-        done = 0
+        done = attempts = 0
+        token = self._begin()
         try:
-            pool = self._pool_open()
             with open(local, "wb") as handle:
                 while done < total:
-                    length = min(CHUNK, total - done)
-                    shell = PowerShell(pool)
-                    shell.add_script(
-                        "param($p, $o, $n) $f = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite');"
-                        " try { $f.Seek($o, 'Begin') | Out-Null; $b = New-Object byte[] $n;"
-                        " $r = $f.Read($b, 0, $n); [Convert]::ToBase64String($b, 0, $r) }"
-                        " finally { $f.Close() }"
-                    ).add_argument(remote).add_argument(done).add_argument(length)
-                    shell.invoke()
-                    if shell.had_errors or not shell.output:
-                        raise RemoteError(f"read failed at byte {done} of {remote}")
-                    data = base64.b64decode(shell.output[0])
-                    if not data:
-                        raise RemoteError(f"empty read at byte {done} of {remote}")
+                    if self._inflight is not token:
+                        raise RemoteError("transfer interrupted")
+                    try:
+                        data = self._read_chunk(remote, done, min(CHUNK, total - done))
+                    except RemoteError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        # One dropped connection used to lose a transfer of
+                        # several GB. The offset is known: reconnect, go on.
+                        attempts += 1
+                        if attempts > 3:
+                            raise self._explain(exc) from exc
+                        self._client = self._pool = None
+                        time.sleep(2 * attempts)
+                        continue
+                    attempts = 0
                     handle.write(data)
                     done += len(data)
                     if progress:
                         progress(done, total)
         except RemoteError:
+            local.unlink(missing_ok=True)   # half an archive is not evidence
             raise
-        except Exception as exc:  # noqa: BLE001
-            raise self._explain(exc) from exc
+        finally:
+            self._end(token)
+
+    def _read_chunk(self, remote: str, offset: int, length: int) -> bytes:
+        from pypsrp.powershell import PowerShell
+
+        shell = PowerShell(self._pool_open())
+        shell.add_script(
+            "param($p, $o, $n) $f = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite');"
+            " try { $f.Seek($o, 'Begin') | Out-Null; $b = New-Object byte[] $n;"
+            " $r = $f.Read($b, 0, $n); [Convert]::ToBase64String($b, 0, $r) }"
+            " finally { $f.Close() }"
+        ).add_argument(remote).add_argument(offset).add_argument(length)
+        shell.invoke()
+        if shell.had_errors or not shell.output:
+            raise RemoteError(f"read failed at byte {offset} of {remote}")
+        data = base64.b64decode(shell.output[0])
+        if not data:
+            raise RemoteError(f"empty read at byte {offset} of {remote}")
+        return data
 
     def close(self) -> None:
         if self._pool is not None:
@@ -333,7 +431,7 @@ class SimulatedTransport:
         if "Remove-Item" in script:
             match = re.search(r"-LiteralPath '([^']+)'", script)
             shutil.rmtree(self._local(match.group(1)), ignore_errors=True)
-            return 0, ""
+            return 0, LEFT_MARK if self._local(match.group(1)).exists() else GONE_MARK
         if ").Length" in script:
             match = re.search(r"-LiteralPath '([^']+)'", script)
             return 0, str(self._local(match.group(1)).stat().st_size)
@@ -383,6 +481,8 @@ class SimulatedTransport:
     def get(self, remote: str, local: Path,
             progress: Callable[[int, int], None] | None = None) -> None:
         source = self._local(remote)
+        if not source.is_file():
+            raise RemoteError(f"{remote} not found on {self.host}")
         total = source.stat().st_size
         local.parent.mkdir(parents=True, exist_ok=True)
         done = 0

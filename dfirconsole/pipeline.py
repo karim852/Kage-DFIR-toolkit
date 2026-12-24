@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -80,6 +81,62 @@ def explain_exit(code: int) -> str:
     if unsigned >= 0xC0000000:
         return f"0x{unsigned:08X} — abnormal process termination"
     return f"exit code {code}"
+
+
+def split_args(text: str) -> list[str]:
+    """Extra arguments as typed: "C:\\Program Files" in quotes stays one
+    argument, and backslashes are left alone."""
+    try:
+        parts = shlex.split(text, posix=False)
+    except ValueError:      # an unclosed quote
+        parts = text.split()
+    return [p[1:-1] if len(p) > 1 and p[0] == p[-1] and p[0] in "\"'" else p for p in parts]
+
+
+def _console_encoding() -> str:
+    """The code page native Windows tools write in: 850 on a French system."""
+    if not IS_WINDOWS:
+        return ""
+    try:
+        import ctypes
+
+        kernel = ctypes.windll.kernel32
+        return f"cp{kernel.GetConsoleOutputCP() or kernel.GetOEMCP()}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def decode_output(raw: bytes, oem: str | None = None) -> str:
+    """Text of a console tool: UTF-8, then the console's own code page.
+
+    Reading cp850 as cp1252 turned "Nom de l'hôte" into something no parser
+    recognised, and "Invité" into another account name.
+    """
+    for encoding in ("utf-8", _console_encoding() if oem is None else oem, "cp1252"):
+        if not encoding:
+            continue
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+async def output_lines(stream: asyncio.StreamReader, longest: int = 1024 * 1024):
+    """Lines of any length. StreamReader.readline() gives up at 64 KB with an
+    exception, which failed the step and left the tool running behind."""
+    buffer = bytearray()
+    while chunk := await stream.read(65536):
+        buffer += chunk
+        *complete, rest = buffer.split(b"\n")
+        for line in complete:
+            yield bytes(line)
+        buffer = bytearray(rest)
+        if len(buffer) > longest:
+            yield bytes(buffer)
+            buffer.clear()
+    if buffer:
+        yield bytes(buffer)
 
 
 class StepFailure(Exception):
@@ -151,6 +208,10 @@ class Case:
         # Evidence source the logs in hand were collected from, so a run whose
         # source changed since cannot analyse the wrong machine's logs.
         self.logs_origin: str | None = None
+        # The same, in full: which host, image or folder, not only which kind.
+        self.evidence: dict | None = None
+        # Every machine named in the timeline (the report only lists ten).
+        self._log_hosts: set[str] = set()
         self.running = False
         self.started_at: float | None = None
         self.finished_at: float | None = None
@@ -288,16 +349,6 @@ class Case:
 
         collected: list[str] = []
 
-        def decode(raw: bytes) -> str:
-            # Windows tools write cp1252, not UTF-8. Without this, accented
-            # error messages come out as mojibake.
-            for encoding in ("utf-8", "cp1252"):
-                try:
-                    return raw.decode(encoding)
-                except UnicodeDecodeError:
-                    continue
-            return raw.decode("utf-8", errors="replace")
-
         # Past this threshold only a sample reaches the browser.
         # `hayabusa update-rules` emits thousands of lines; inserting them one
         # by one into the DOM freezes the tab.
@@ -308,8 +359,8 @@ class Case:
             assert process.stdout is not None
             count = 0
             warned = False
-            while line := await process.stdout.readline():
-                text = decode(line).rstrip()
+            async for line in output_lines(process.stdout):
+                text = decode_output(line).rstrip()
                 if not text:
                     continue
                 collected.append(text)
@@ -363,14 +414,16 @@ class Case:
             else:
                 await asyncio.gather(*tasks)   # no limit imposed
         except asyncio.TimeoutError:
-            process.kill()
             raise StepFailure(f"Timed out after {int(timeout)} s")
-        except asyncio.CancelledError:
-            process.kill()
-            raise
         finally:
             if beat:
                 beat.cancel()
+            # Whatever went wrong, no tool is left running behind the console.
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
         return process.returncode or 0, "\n".join(collected)
 
     async def probe(self, args: list[str], cwd: Path, timeout: float = 60) -> str:
@@ -380,18 +433,81 @@ class Case:
         """
         try:
             process = await asyncio.create_subprocess_exec(
-                *args, cwd=str(cwd),
+                *args, cwd=str(cwd), stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             )
-            raw, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        except (OSError, asyncio.TimeoutError):
+        except OSError:
             return ""
-        for encoding in ("utf-8", "cp1252"):
-            try:
-                return raw.decode(encoding)
-            except UnicodeDecodeError:
-                continue
-        return raw.decode("utf-8", errors="replace")
+        try:
+            raw, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return ""
+        finally:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+        return decode_output(raw)
+
+    def _set_aside(self, path: Path, step_id: str) -> None:
+        """Rename an earlier result before writing a new one in its place.
+
+        Every tool gets a clean spot, so a tool that fails can no longer hand
+        over the previous run's file as if it were its own, and nothing already
+        collected is destroyed.
+        """
+        if not path.exists():
+            return
+        stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y%m%d-%H%M%S")
+        base = f"{path.stem}-{stamp}" if path.is_file() else f"{path.name}-{stamp}"
+        suffix = path.suffix if path.is_file() else ""
+        target, count = path.with_name(base + suffix), 1
+        while target.exists():
+            count += 1
+            target = path.with_name(f"{base}-{count}{suffix}")
+        try:
+            path.rename(target)
+        except OSError as exc:
+            raise StepFailure(f"{path} is in use ({exc.strerror or exc}). Close the program "
+                              "that has it open, then run the step again.") from exc
+        self.log(f"Earlier {path.name} kept as {target.name}.", step=step_id)
+
+    # -- which evidence ---------------------------------------------------
+    def _evidence_now(self) -> dict:
+        """The evidence the settings point at."""
+        settings = self.settings
+        source = (settings.logs_source or "collector").lower()
+        return {
+            "demo": settings.demo_mode, "source": source,
+            "image_path": settings.image_path if source == "image" else "",
+            "logs_path": settings.logs_path if source == "custom" else "",
+            "remote_host": settings.remote_host.lower() if source == "remote" else "",
+        }
+
+    def _relate_system(self) -> None:
+        """Is the captured system the machine the logs come from?
+
+        With a folder of logs copied from elsewhere, the capture describes the
+        analyst's own workstation. Its accounts and sockets are not evidence:
+        they used to add indicators and points to someone else's case.
+        """
+        if not self.system:
+            return
+        self.system.pop("foreign", None)
+        source = (self.evidence or self._evidence_now())["source"]
+        host = ((self.system.get("host") or {}).get("hostname") or "").split(".")[0].lower()
+        if (source == "custom" and self.system.get("source") == "live" and host
+                and self._log_hosts and host not in self._log_hosts):
+            self.system["foreign"] = (
+                f"This describes {host.upper()}, the machine Kage runs on. The logs come from "
+                f"{', '.join(sorted(self._log_hosts)[:3]).upper()}: nothing below counts in the "
+                "score, the indicators or the summary.")
+            self.log(self.system["foreign"], level="warn", step="system")
+
+    def _case_system(self) -> dict | None:
+        """The system context, when it is part of the evidence."""
+        return None if (self.system or {}).get("foreign") else self.system
 
     # -- steps ------------------------------------------------------------
     async def step_workspace(self) -> str:
@@ -432,7 +548,7 @@ class Case:
                 "fail. Restart with right-click -> Run as administrator.",
                 level="warn", step="workspace",
             )
-        else:
+        elif is_admin():
             self.log("Administrator rights confirmed.", level="ok", step="workspace")
         return f"{settings.root}"
 
@@ -450,7 +566,7 @@ class Case:
                      "quarantining the evidence fetched into the workspace.", step="defender")
         _, output = await self.run_command(
             ["powershell", "-NoProfile", "-Command",
-             f"Add-MpPreference -ExclusionPath '{path}' ; "
+             f"Add-MpPreference -ExclusionPath {remote_module.ps_quote(path)} ; "
              f"(Get-MpPreference).ExclusionPath"],
             cwd=self.settings.root, step_id="defender", timeout=180,
         )
@@ -470,6 +586,11 @@ class Case:
         return f"{path} excluded from Defender"
 
     # -- locating the tooling ----------------------------------------------
+    # "hayabusa*win*" also matches the downloaded archive: an interrupted
+    # download was then "already present" for good.
+    NOT_A_PROGRAM = {".zip", ".part", ".gz", ".7z", ".sha256", ".pdb", ".txt", ".md", ".log",
+                     ".lic", ".yml", ".csv"}
+
     def _locate(self, patterns: tuple[str, ...], home: Path | None = None) -> Path | None:
         """Find a binary, its own folder first.
 
@@ -484,20 +605,28 @@ class Case:
             roots.append(home)
         roots += [self.settings.tools_dir, self.settings.root, PROJECT_DIR, Path.cwd()]
 
+        # Never from evidence\\ or output\\: a disk image leaves the suspect's
+        # own executables there, and a file named CyLR.exe among them would
+        # have been launched, elevated, on the analyst's machine.
+        off_limits = {(root / name).resolve() for root in roots for name in ("evidence", "output")}
+
+        def usable(candidate: Path) -> bool:
+            if candidate.suffix.lower() in self.NOT_A_PROGRAM or not candidate.is_file():
+                return False
+            return not off_limits & set(candidate.resolve().parents)
+
         seen: set[Path] = set()
         for root in roots:
             if not root.exists() or root in seen:
                 continue
             seen.add(root)
             for pattern in patterns:
-                match = next((f for f in sorted(root.glob(pattern)) if f.is_file()), None)
+                match = next((f for f in sorted(root.glob(pattern)) if usable(f)), None)
                 if match:
                     return match
-        for root in roots:
-            if not root.exists():
-                continue
+        for root in seen:
             for pattern in patterns:
-                match = next((f for f in sorted(root.rglob(pattern)) if f.is_file()), None)
+                match = next((f for f in sorted(root.rglob(pattern)) if usable(f)), None)
                 if match:
                     return match
         return None
@@ -548,6 +677,7 @@ class Case:
         if archive.suffix.lower() == ".zip":
             if not zipfile.is_zipfile(archive):
                 self.log(f"{archive.name} is not a usable archive.", level="error", step="tools")
+                archive.unlink(missing_ok=True)
                 return None
             with zipfile.ZipFile(archive) as zf:
                 zf.extractall(target_dir)
@@ -603,7 +733,12 @@ class Case:
                     found.append(binary.name)
                     continue
                 self.log(f"{key} missing — fetching from GitHub.", level="warn", step="tools")
-                binary = await self._fetch_tool(client, key, target_dir)
+                try:
+                    binary = await self._fetch_tool(client, key, target_dir)
+                except httpx.HTTPError as exc:
+                    self.log(f"No download: {type(exc).__name__}. Without Internet access, "
+                             f"unzip the release into {target_dir}.", level="error", step="tools")
+                    binary = None
                 if binary is None:
                     self.log(f"{key} could not be installed.", level="error", step="tools")
                     continue
@@ -624,11 +759,10 @@ class Case:
             if path:
                 self.log(f"{path.name}  sha256={sha256_file(path)}", step="tools")
 
-        if not self.find_cylr() and not self.find_hayabusa():
-            raise StepFailure(
-                f"No tool available. Expected folders: {settings.cylr_dir}, "
-                f"{settings.hayabusa_dir}, {settings.thor_dir}."
-            )
+        missing = [f"{key} (expected in {folder})" for key, finder, folder in wanted
+                   if finder() is None]
+        if missing:
+            raise StepFailure("Missing tool: " + ", ".join(missing) + ".")
         self.steps["tools"].artifacts = found + fetched
         return f"{len(found)} present, {len(fetched)} downloaded"
 
@@ -641,7 +775,8 @@ class Case:
             if response.status_code >= 400:
                 raise StepFailure(f"HTTP {response.status_code} on {url}")
             total = int(response.headers.get("content-length") or 0)
-            with target.open("wb") as handle:
+            partial = target.with_name(target.name + ".part")
+            with partial.open("wb") as handle:
                 async for chunk in response.aiter_bytes(262144):
                     handle.write(chunk)
                     downloaded += len(chunk)
@@ -655,11 +790,21 @@ class Case:
                         else:
                             self.log(f"  {target.name}: {downloaded // 1048576} MB",
                                      level="out", step=step_id)
+        partial.replace(target)
         self.log(f"Received {downloaded // 1024} KB into {target}", level="ok", step=step_id)
 
     async def step_collect(self) -> str:
+        wanted, previous = self._evidence_now(), self.evidence
+        # Until this collection succeeds, there is no evidence in hand.
+        self.logs_dir = self.logs_origin = self.evidence = None
+        self.image = self.remote = None
+        if previous is not None and previous != wanted:
+            self.log("Other evidence than the previous run: its results are cleared.",
+                     level="warn", step="collect")
+            self.report = self.thor = self.ai = self.system = None
+            self._log_hosts = set()
         summary = await self._collect()
-        self.logs_origin = (self.settings.logs_source or "collector").lower()
+        self.logs_origin, self.evidence = wanted["source"], wanted
         return summary
 
     async def _collect(self) -> str:
@@ -705,13 +850,15 @@ class Case:
         settings.evidence_dir.mkdir(parents=True, exist_ok=True)
         settings.output_dir.mkdir(parents=True, exist_ok=True)
 
-        archive_name = f"{settings.case_name}.zip".replace(" ", "_")
+        archive_name = f"{settings.case_slug}.zip"
+        self._set_aside(settings.evidence_dir / archive_name, "collect")
+        before = set(settings.evidence_dir.glob("*.zip"))
         args = [
             str(cylr),
             "-od", str(settings.evidence_dir),
             "-of", archive_name,
             "-l", str(settings.output_dir / "cylr.log"),
-            *[a for a in settings.cylr_args.split() if a],
+            *split_args(settings.cylr_args),
         ]
         self.log(f"Collector: CyLR ({cylr})", level="ok", step="collect")
 
@@ -719,10 +866,10 @@ class Case:
 
         archive = settings.evidence_dir / archive_name
         if not archive.exists():
-            # CyLR falls back to the hostname if -of is refused.
-            archive = next(
-                (p for p in settings.evidence_dir.glob("*.zip") if p.is_file()), None
-            )
+            # CyLR falls back to the hostname if -of is refused. Only an archive
+            # that was not there before is this run's.
+            archive = next((p for p in sorted(settings.evidence_dir.glob("*.zip"))
+                            if p.is_file() and p not in before), None)
         if archive is None or not archive.exists():
             hint = ""
             if "--force-native" not in settings.cylr_args:
@@ -731,7 +878,8 @@ class Case:
                         "back to the Windows API.")
             raise StepFailure(f"CyLR produced no archive — {explain_exit(code)}.{hint}")
 
-        produced = self._unpack_collection(archive)
+        # Off the event loop: several GB froze the page and the Stop button.
+        produced = await asyncio.to_thread(self._unpack_collection, archive)
         self.logs_dir = self._find_logs_dir(extra=produced, only=True)
         if self.logs_dir is None:
             raise StepFailure(
@@ -780,7 +928,7 @@ class Case:
         transport = self._remote_transport()
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in settings.case_name)
         workdir = f"C:\\Windows\\Temp\\Kage-{safe}"
-        archive_name = f"{settings.case_name}.zip".replace(" ", "_")
+        archive_name = f"{settings.case_slug}.zip"
         record: dict = {"host": settings.remote_host, "transport": "", "workdir": workdir,
                         "started": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         ps = lambda script: ["powershell", "-NoProfile", "-Command", script]  # noqa: E731
@@ -803,10 +951,10 @@ class Case:
 
             args = [remote_cylr, "-od", workdir, "-of", archive_name,
                     "-l", f"{workdir}\\cylr.log",
-                    *[a for a in settings.cylr_args.split() if a]]
+                    *split_args(settings.cylr_args)]
             self.log("Collector: CyLR, running on the remote host (a few minutes, "
                      "the output arrives when it ends)…", level="ok", step="collect")
-            code, output = await asyncio.to_thread(transport.run, args, 3600)
+            code, output = await self._remote_long(transport, args, 0, "collect")
             for line in output.splitlines()[-40:]:
                 if line.strip():
                     self.log(line.rstrip(), level="out", step="collect")
@@ -814,13 +962,14 @@ class Case:
             remote_archive = f"{workdir}\\{archive_name}"
             _, digest = await asyncio.to_thread(transport.run, ps(
                 f"(Get-FileHash -Algorithm SHA256 -LiteralPath "
-                f"{remote_module.ps_quote(remote_archive)}).Hash"), 600)
+                f"{remote_module.ps_quote(remote_archive)}).Hash"), 3600)
             remote_hash = (digest.strip().splitlines() or [""])[-1].strip().lower()
             if not re.fullmatch(r"[0-9a-f]{64}", remote_hash):
                 raise StepFailure(f"CyLR produced no archive on {hello.get('hostname')} "
                                   f"— {explain_exit(code)}.")
 
             local = settings.evidence_dir / archive_name
+            self._set_aside(local, "collect")
             started = time.monotonic()
             last = [0.0]
 
@@ -833,7 +982,7 @@ class Case:
                              f"{human_size(total)} ({rate:.1f} MB/s)", step="collect")
 
             await asyncio.to_thread(transport.get, remote_archive, local, progress)
-            local_hash = remote_module.sha256_file(local)
+            local_hash = await asyncio.to_thread(remote_module.sha256_file, local)
             if local_hash != remote_hash:
                 raise StepFailure(f"Archive damaged in transit: SHA-256 {local_hash[:16]}… "
                                   f"here, {remote_hash[:16]}… on the host. Run the step again.")
@@ -846,11 +995,7 @@ class Case:
         finally:
             # Leave the target as it was found, even after a failure.
             try:
-                await asyncio.to_thread(transport.run, ps(
-                    f"Remove-Item -Recurse -Force -LiteralPath {remote_module.ps_quote(workdir)} "
-                    "-ErrorAction SilentlyContinue"), 120)
-                self.log(f"Removed {workdir} from the remote host.", step="collect")
-                record["cleaned"] = True
+                record["cleaned"] = await self._clean_remote(transport, workdir, "collect")
             except Exception as exc:  # noqa: BLE001
                 self.log(f"Could not remove {workdir} on the remote host: {exc}",
                          level="warn", step="collect")
@@ -858,11 +1003,11 @@ class Case:
             transport.close()
 
         record["ended"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        manifest = settings.output_dir / f"{settings.case_name}-remote-manifest.json"
+        manifest = settings.output_dir / f"{settings.case_slug}-remote-manifest.json"
         manifest.write_text(json.dumps(record, indent=2), encoding="utf-8")
         self.remote = {**record, "manifest": manifest.name}
 
-        produced = self._unpack_collection(local)
+        produced = await asyncio.to_thread(self._unpack_collection, local)
         self.logs_dir = self._find_logs_dir(extra=produced, only=True)
         if self.logs_dir is None:
             raise StepFailure(f"Archive {archive_name} unpacked but it contains no event "
@@ -871,13 +1016,54 @@ class Case:
         return (f"{human_size(record['size'])} collected by CyLR on "
                 f"{record.get('hostname')}, verified")
 
+    async def _remote_long(self, transport, argv: list[str], limit: float, step_id: str):
+        """A long command on the target. Its output only comes back at the end,
+        so say every few minutes that it is still going, as a local scan does.
+        `limit` 0 means none: how long to wait is the analyst's decision."""
+        started = time.monotonic()
+
+        async def tick() -> None:
+            while True:
+                await asyncio.sleep(180)
+                self.log(f"… still running on the remote host "
+                         f"({(time.monotonic() - started) / 60:.0f} min)",
+                         level="warn", step=step_id)
+
+        beat = asyncio.create_task(tick())
+        try:
+            return await asyncio.to_thread(transport.run, argv, limit)
+        finally:
+            beat.cancel()
+
+    async def _clean_remote(self, transport, workdir: str, step_id: str) -> bool:
+        """Remove the working folder from the target, and check that it is gone."""
+        _, answer = await asyncio.to_thread(
+            transport.run, ["powershell", "-NoProfile", "-Command",
+                            remote_module.cleanup_script(workdir)], 120)
+        if remote_module.LEFT_MARK in answer:
+            self.log(f"{workdir} is STILL on the remote host (a file in it is in use). "
+                     "Remove it by hand.", level="error", step=step_id)
+            return False
+        if remote_module.GONE_MARK not in answer:
+            self.log(f"Clean-up not confirmed by the remote host: check that {workdir} is gone.",
+                     level="error", step=step_id)
+            return False
+        self.log(f"Removed {workdir} from the remote host.", step=step_id)
+        return True
+
     async def _system_from_remote(self) -> str:
         transport = self._remote_transport()
         try:
             hello = await self._remote_hello(transport)
 
             async def run(argv: list[str], timeout: float) -> str:
-                _, text = await asyncio.to_thread(transport.run, argv, timeout)
+                try:
+                    _, text = await asyncio.to_thread(transport.run, argv, timeout)
+                except remote_module.RemoteTimeout as exc:
+                    # As on a live host: one slow command leaves its card
+                    # empty, it does not cancel the rest of the capture.
+                    self.log(str(exc), level="warn", step="system")
+                    return ""
                 return text
 
             async def root_entries() -> list[dict]:
@@ -910,7 +1096,10 @@ class Case:
             )
             return []
 
+        # A folder of its own: unpacked over an earlier collection, logs that
+        # only the earlier host had stayed there and were analysed as well.
         target = self.settings.evidence_dir / archive.stem
+        self._set_aside(target, "collect")
         target.mkdir(parents=True, exist_ok=True)
         try:
             with zipfile.ZipFile(archive) as zf:
@@ -959,10 +1148,30 @@ class Case:
         self.log(f"Opening {settings.image_path} …", step="collect")
         target, path = await asyncio.to_thread(self._open_image)
         fingerprint = await asyncio.to_thread(image_module.image_fingerprint, path)
+        shortfall = await asyncio.to_thread(image_module.disk_shortfall, target)
+        if shortfall:
+            fingerprint["missing"].append(shortfall)
+        incomplete = "; ".join(fingerprint["missing"])
+        if incomplete:
+            self.log(f"THIS IMAGE IS INCOMPLETE: {incomplete}. What can be read is analysed, "
+                     "but logs, accounts and files may be missing or cut.",
+                     level="error", step="collect")
         host = await asyncio.to_thread(image_module.describe_host, target, path)
         self.log(f"{fingerprint['format']} · {fingerprint['size'] / 1024 ** 3:.2f} GB · "
                  f"Windows found: {host.get('os_name') or 'unknown edition'} "
                  f"on {host.get('hostname') or 'an unnamed host'}", level="ok", step="collect")
+
+        # The image against the hash recorded when it was acquired.
+        acquired = await asyncio.to_thread(image_module.acquisition_check, target, path)
+        fingerprint["acquisition"] = acquired
+        fingerprint["damage"] = []
+        if acquired.get("check") == "match":
+            self.log(f"Content matches the acquisition MD5 {acquired['md5']}.",
+                     level="ok", step="collect")
+        elif acquired.get("check") == "MISMATCH":
+            fingerprint["damage"].append("content no longer matches its acquisition MD5")
+        elif acquired:
+            self.log(f"Acquisition MD5 {acquired['md5']} — {acquired['check']}.", step="collect")
 
         # Folders flagged at the disk root get their executables extracted
         # too: C:\\Tools is exactly where an intruder leaves things.
@@ -970,30 +1179,50 @@ class Case:
         flagged = [e["name"] for e in sysinfo_module.analyse_root_entries(listing)
                    if e["kind"] == "folder"]
 
-        destination = settings.evidence_dir / settings.case_name / "image"
+        destination = settings.evidence_dir / settings.case_slug / "image"
         if destination.exists():
             shutil.rmtree(destination, ignore_errors=True)
         result = await asyncio.to_thread(
             image_module.extract, target, destination, settings.image_files_mb,
             flagged, progress,
         )
+        blocks = await asyncio.to_thread(image_module.damaged_blocks, target)
+        if blocks:
+            fingerprint["damage"].append(f"{blocks} damaged block(s) read")
+        damage = "; ".join(fingerprint["damage"])
+        if damage:
+            self.log(f"THIS IMAGE IS DAMAGED: {damage}. Unreadable blocks were read as zeros, "
+                     "so events and files may be missing or altered. Work from another copy "
+                     "if there is one.", level="error", step="collect")
         if not result["counts"]["logs"]:
             raise StepFailure(
-                f"No event log found in {path.name} under "
-                "Windows\\System32\\winevt\\Logs. The timeline cannot be built.")
+                (f"The image is INCOMPLETE ({incomplete}). " if incomplete else "")
+                + (f"The image is DAMAGED ({damage}). " if damage else "")
+                + f"No event log found in {path.name} under "
+                "Windows\\System32\\winevt\\Logs. The timeline cannot be built."
+                + ("" if incomplete else " If this disk should have logs, the image file "
+                   "may be damaged or cut short: compare its size and hash with the original."))
 
         manifest = image_module.write_manifest(
             result, fingerprint, host,
-            settings.output_dir / f"{settings.case_name}-image-manifest.json",
+            settings.output_dir / f"{settings.case_slug}-image-manifest.json",
         )
         self.logs_dir = destination / "Logs"
         self.image = {**fingerprint, "host": host, "counts": result["counts"],
                       "extracted_to": str(destination), "manifest": manifest.name}
-        self.log(f"Manifest with {len(result['manifest'])} SHA-256 hashes: {manifest}",
+        hashes = len([entry for entry in result["manifest"] if entry["sha256"]])
+        self.log(f"Manifest with {hashes} SHA-256 hashes: {manifest}",
                  level="ok", step="collect")
+        if result["counts"]["failed"]:
+            self.log(f"{result['counts']['failed']} file(s) could not be extracted; the manifest "
+                     "names each one and why.", level="warn", step="collect")
+        if result["counts"]["incomplete"]:
+            self.log(f"{result['counts']['incomplete']} file(s) came out short or damaged; "
+                     "the manifest names them.", level="error", step="collect")
         self.steps["collect"].artifacts = [manifest.name]
         counts = result["counts"]
-        return (f"{counts['logs']} logs · {counts['hives']} hives · "
+        return (("INCOMPLETE IMAGE — " if incomplete else "")
+                + ("DAMAGED IMAGE — " if damage else "") + f"{counts['logs']} logs · {counts['hives']} hives · "
                 f"{counts['files']} executables from {path.name}")
 
     def _use_existing_logs(self, source: str) -> str:
@@ -1017,6 +1246,11 @@ class Case:
             raise StepFailure(f"Folder not found: {path}")
 
         evtx = list(path.glob("*.evtx"))
+        if not evtx and source == "custom":
+            # The root of a CyLR or KAPE output: the logs are a few levels down.
+            nested = self._find_logs_dir(extra=[path], only=True)
+            if nested:
+                path, evtx = nested, list(nested.glob("*.evtx"))
         if not evtx:
             raise StepFailure(f"No .evtx file in {path}")
 
@@ -1047,7 +1281,9 @@ class Case:
             if not root.exists():
                 continue
             for name in ("Logs", "logs", "EventLogs", "Event Logs"):
-                candidates += [p for p in root.rglob(name) if p.is_dir()]
+                # C:\\Windows\\Logs is a "Logs" folder too, without one event log.
+                candidates += [p for p in root.rglob(name)
+                               if p.is_dir() and next(p.glob("*.evtx"), None)]
         if candidates:
             return max(candidates, key=lambda p: p.stat().st_mtime)
 
@@ -1074,6 +1310,15 @@ class Case:
         Everything is read-only. None of this appears in an event log, and it
         is the first thing an analyst asks for.
         """
+        summary = await self._capture()
+        # Replayed after the analysis: score and indicators follow.
+        self._relate_system()
+        if self.report:
+            self._merge_system_iocs()
+            self._rescore()
+        return summary
+
+    async def _capture(self) -> str:
         settings = self.settings
         if settings.demo_mode:
             from .demo import demo_system
@@ -1350,10 +1595,20 @@ class Case:
             from .demo import build_demo_timeline
 
             self.log("Demonstration mode: synthetic timeline.", level="warn", step="timeline")
+            self._set_aside(settings.timeline_csv, "timeline")
             build_demo_timeline(settings.timeline_csv)
             return str(settings.timeline_csv)
 
         source = (settings.logs_source or "collector").lower()
+        if self.steps["collect"].status == FAILED:
+            raise StepFailure("The last collection failed: run it again first. Older logs in "
+                              "the evidence folder are not used in its place.")
+        if self.logs_dir and self.evidence and self.evidence != self._evidence_now():
+            raise StepFailure(
+                f"The logs in hand ({self.logs_dir}) were collected from another "
+                f"{'folder, image or host' if self.logs_origin == source else 'source'} than the "
+                "one now in Settings. Run the collection again first, so the timeline is built "
+                "from the right machine.")
         if self.logs_dir and self.logs_origin and self.logs_origin != source:
             raise StepFailure(
                 f"The logs in hand were collected from the {self.logs_origin} source "
@@ -1363,11 +1618,19 @@ class Case:
         if hayabusa is None:
             raise StepFailure(f"Hayabusa not found under {settings.tools_dir}. Run the \"Locate the tooling\" step.")
         logs = self.logs_dir or self._find_logs_dir()
+        if logs and not self.logs_dir:
+            self.log(f"No collection in this session: using the most recent logs found in the "
+                     f"evidence folder, {logs}. Check that they belong to this case.",
+                     level="warn", step="timeline")
         if not logs:
             raise StepFailure("No log directory: run the collection first.")
         self.log(f"Logs analysed: {logs}", step="timeline")
         self.logs_dir = logs
         settings.output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Hayabusa never overwrites its output: it says so, exits 0, and the
+        # previous case's timeline was then analysed as this one's.
+        self._set_aside(settings.timeline_csv, "timeline")
 
         subcommand, sub_help = await self._hayabusa_timeline_cmd(hayabusa)
         self.log(f"Hayabusa subcommand: {subcommand}", step="timeline")
@@ -1418,8 +1681,12 @@ class Case:
                 "Hayabusa refused the command: "
                 + (output.strip().splitlines()[0] if output.strip() else "empty output")
             )
-        if code != 0 and not settings.timeline_csv.exists():
-            raise StepFailure(f"{args[1]} failed — {explain_exit(code)}.")
+        if not settings.timeline_csv.exists():
+            said = next((line.strip() for line in reversed(output.splitlines())
+                         if "error" in line.lower()), "")
+            raise StepFailure(f"{args[1]} wrote no timeline — {explain_exit(code)}."
+                              + (f" Hayabusa says: {timeline_module.plain(said)[:300]}" if said else ""))
+        self.steps["timeline"].artifacts = [settings.timeline_csv.name]
         size = settings.timeline_csv.stat().st_size // 1024
         return f"hayabusa-output.csv ({size} KB)"
 
@@ -1432,7 +1699,17 @@ class Case:
         if report.errors:
             for error in report.errors[:5]:
                 self.log(error, level="warn", step="analyse")
+        if not report.total and report.errors and path.stat().st_size > 3:
+            raise StepFailure(report.errors[0])
+        if not report.total:
+            self.log("The timeline holds no event: empty logs, or none that a rule covers. A "
+                     "score of 0 here means \"nothing was seen\", not \"nothing happened\".",
+                     level="warn", step="analyse")
         self.report = report.to_dict()
+        self._log_hosts = {name.split(".")[0].lower() for name in report.computers}
+        if self.ai:      # written about the previous timeline
+            self.ai = None
+            self.bus.emit("ai", ai=None)
         levels = self.report["levels"]
         self.log(
             f"{self.report['total']} events — critical {levels['critical']}, "
@@ -1441,7 +1718,9 @@ class Case:
         )
         self.log(f"{len(self.report['iocs'])} indicator(s) extracted.", step="analyse")
         self.steps["analyse"].artifacts = [path.name]
+        self._relate_system()
         self._merge_system_iocs()
+        self._merge_yara_iocs()
         self._rescore()
         return f"score {self.report['risk_score']}/100 — {self.report['verdict']}"
 
@@ -1463,8 +1742,8 @@ class Case:
             # Only connections already judged suspicious corroborate anything:
             # a browser talking to Google used to add 4 points to every case.
             "live_connections": len(sysinfo_module.suspicious_peers(
-                (self.system or {}).get("connections", []))),
-            "coverage": ((self.system or {}).get("coverage") or {}).get("score"),
+                (self._case_system() or {}).get("connections", []))),
+            "coverage": ((self._case_system() or {}).get("coverage") or {}).get("score"),
         }
 
         report = timeline_module.TimelineReport()
@@ -1475,9 +1754,10 @@ class Case:
 
         self.report["risk_score"] = breakdown["score"]
         self.report["score_breakdown"] = breakdown
-        self.report["verdict"] = timeline_module.TimelineReport.verdict_for(
-            breakdown["score"], breakdown["confidence"]
-        )
+        self.report["verdict"] = (
+            timeline_module.TimelineReport.verdict_for(breakdown["score"], breakdown["confidence"])
+            if self.report.get("total") or breakdown["score"]
+            else timeline_module.TimelineReport.NOTHING_READ)
         self.bus.emit("report", report=self.report)
 
     def _merge_yara_iocs(self) -> None:
@@ -1516,7 +1796,7 @@ class Case:
         one seen in a three-day-old log entry — and it appears nowhere in the
         timeline.
         """
-        if not self.report or not self.system:
+        if not self.report or not self._case_system():
             return
         existing = {(i["type"], i["value"]) for i in self.report["iocs"]}
         added = 0
@@ -1570,11 +1850,12 @@ class Case:
             self.log("Sweeping a whole volume — expect several hours. This step "
                      "has no time limit.", level="warn", step="yara")
 
-        extra = [a for a in settings.thor_args.split() if a]
+        extra = split_args(settings.thor_args)
         if not any(a in ("-p", "--path") for a in extra):
             extra += ["-p", str(target)]
 
         log_path = settings.output_dir / "thor-lite.log"
+        self._set_aside(log_path, "yara")
         limit = settings.thor_timeout_min * 60 if settings.thor_timeout_min else 0
         if limit:
             self.log(f"Automatic abort after {settings.thor_timeout_min} min.",
@@ -1624,6 +1905,12 @@ class Case:
         from_file = timeline_module.parse_thor_log(log_path)
         if len(from_file["entries"]) >= len(live["entries"]):
             self.thor = from_file
+
+        if not log_path.exists() and not live["entries"]:
+            # An expired licence ended here as "0 alert(s)", in green.
+            self.thor = None
+            raise StepFailure(f"THOR did not scan anything — {explain_exit(code)}. Its own "
+                              "message is in the log above (often the licence).")
 
         # Separate "THOR found nothing" from "I could not read its output".
         self.log(
@@ -1683,13 +1970,14 @@ class Case:
             or list(self.REMOTE_YARA_SCOPE)
         ps = lambda script: ["powershell", "-NoProfile", "-Command", script]  # noqa: E731
         q = remote_module.ps_quote
+        bundle = settings.output_dir / "thor-push.zip"
+        self._set_aside(log_path, "yara")
         try:
             hello = await self._remote_hello(transport)
             self.log(f"Scanner: THOR Lite, run on {hello.get('hostname')} over "
                      f"{transport.label}.", level="ok", step="yara")
             self.log(f"Scope on the remote host: {'; '.join(scope)}", step="yara")
 
-            bundle = settings.output_dir / "thor-push.zip"
             self.log(f"Packing {thor.parent} to push it…", step="yara")
             await asyncio.to_thread(_zip_folder, thor.parent, bundle)
             await asyncio.to_thread(transport.run, ps(
@@ -1702,27 +1990,33 @@ class Case:
                 f"Expand-Archive -LiteralPath {q(workdir + chr(92) + 'thor.zip')} "
                 f"-DestinationPath {q(workdir)} -Force"), 600)
 
-            extra = [a for a in settings.thor_args.split() if a]
+            extra = split_args(settings.thor_args)
             if not any(a in ("-p", "--path") for a in extra):
                 for folder in scope:
                     extra += ["-p", folder]
-            limit = settings.thor_timeout_min * 60 if settings.thor_timeout_min else 6 * 3600
+            limit = settings.thor_timeout_min * 60
             self.log("THOR is running on the remote host; its verdicts arrive when the "
                      "scan ends.", step="yara")
-            code, output = await asyncio.to_thread(
-                transport.run, [f"{workdir}\\{thor.name}", *extra, "--logfile", remote_log], limit)
+            code, output = await self._remote_long(
+                transport, [f"{workdir}\\{thor.name}", *extra, "--logfile", remote_log],
+                limit, "yara")
             for line in output.splitlines()[-20:]:
                 if line.strip():
                     self.log(line.rstrip(), level="out", step="yara")
-            await asyncio.to_thread(transport.get, remote_log, log_path)
+            try:
+                await asyncio.to_thread(transport.get, remote_log, log_path)
+            except remote_module.RemoteError as exc:
+                if "not found" not in str(exc):
+                    raise
+                raise StepFailure(
+                    f"THOR did not scan anything on {hello.get('hostname')} — {explain_exit(code)}. "
+                    "Its own message is in the log above (often the licence).") from exc
         except remote_module.RemoteError as exc:
             raise StepFailure(str(exc)) from exc
         finally:
             try:
-                await asyncio.to_thread(transport.run, ps(
-                    f"Remove-Item -Recurse -Force -LiteralPath {q(workdir)} "
-                    "-ErrorAction SilentlyContinue"), 120)
-                self.log(f"Removed {workdir} from the remote host.", step="yara")
+                bundle.unlink(missing_ok=True)
+                await self._clean_remote(transport, workdir, "yara")
             except Exception as exc:  # noqa: BLE001
                 self.log(f"Could not remove {workdir} on the remote host: {exc}",
                          level="warn", step="yara")
@@ -1750,7 +2044,8 @@ class Case:
             return Path(self.settings.yara_path.strip())
         # From a disk image, scan what was extracted from it — not every
         # collection that ever landed in evidence\.
-        if self.image and Path(self.image.get("extracted_to", "")).exists():
+        source = (self.settings.logs_source or "collector").lower()
+        if source == "image" and self.image and Path(self.image.get("extracted_to", "")).exists():
             return Path(self.image["extracted_to"])
         return self.settings.evidence_dir
 
@@ -1782,7 +2077,16 @@ class Case:
         enriched = await enricher.enrich(iocs, limit=limit, on_progress=progress)
         flagged = [i for i in enriched if i.get("threat") in ("malicious", "suspicious")]
         self._rescore()
-        return f"{len(enriched)} checked, {len(flagged)} flagged"
+        for reason in enricher.stopped.values():
+            self.log(f"{reason}: the remaining indicators were not sent to it.",
+                     level="error", step="enrich")
+        blank = len([i for i in enriched if i.get("threat") == "unchecked"])
+        if enriched and blank == len(enriched):
+            raise StepFailure("No indicator could be checked — "
+                              + ("; ".join(enricher.stopped.values()) or "no service answered")
+                              + ". They stay marked \"unchecked\", not \"clean\".")
+        return (f"{len(enriched) - blank} checked, {len(flagged)} flagged"
+                + (f", {blank} NOT checked" if blank else ""))
 
     async def step_ai(self) -> str:
         if not self.report:
@@ -1808,13 +2112,13 @@ class Case:
             provider=settings.ai_provider,
             base_url=settings.ai_base_url,
             max_chars=settings.ai_max_chars,
-            system=self.system,
+            system=self._case_system(),
             thor=self.thor,
             context={
                 "case": settings.case_name,
                 "analyst": settings.analyst,
                 "hosts": [c for c, _ in self.report.get("computers", [])],
-                "coverage": (self.system or {}).get("coverage"),
+                "coverage": (self._case_system() or {}).get("coverage"),
             },
         )
         if self.ai.get("note"):
@@ -1882,13 +2186,18 @@ class Case:
                 step.status = RUNNING
                 step.started = time.time()
                 step.message = ""
+                # Nothing left over from an earlier run: the old end time gave
+                # a negative duration, and a failed replay kept the old seal.
+                step.ended = None
+                step.seal = step.seal_basis = ""
+                step.artifacts = []
                 self._push_step(step)
                 self.log(f"▶ {step.label}", level="head", step=step_id)
                 try:
                     message = await handlers[step_id]()
                     step.status = DONE
                     step.message = message
-                    step.seal, step.seal_basis = self._seal(step)
+                    step.seal, step.seal_basis = await asyncio.to_thread(self._seal, step)
                     self.log(f"✔ {step.label} — {message}", level="ok", step=step_id)
                 except StepFailure as exc:
                     step.status = SKIPPED if step.optional else FAILED
@@ -1940,7 +2249,8 @@ class Case:
         self.image = None
         self._image_target = None
         self.remote = None
-        self.logs_origin = None
+        self.logs_origin = self.evidence = None
+        self._log_hosts = set()
         self.started_at = self.finished_at = None
         self.bus.clear_history()
 

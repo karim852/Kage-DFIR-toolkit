@@ -551,7 +551,25 @@ AUDIT_SUBCATEGORIES: list[tuple[tuple[str, ...], str, str]] = [
     (("File System", "Système de fichiers"), "File system", "useful"),
 ]
 
-AUDIT_OFF = re.compile(r"^(no auditing|aucun audit|)$", re.I)
+# Subcategory GUIDs are the same on every Windows; the names are translated.
+AUDIT_GUIDS = {
+    "Process creation": "{0cce922b-69ae-11d9-bed3-505054503030}",
+    "Logon": "{0cce9215-69ae-11d9-bed3-505054503030}",
+    "Logoff": "{0cce9216-69ae-11d9-bed3-505054503030}",
+    "Special logon": "{0cce921b-69ae-11d9-bed3-505054503030}",
+    "Account lockout": "{0cce9217-69ae-11d9-bed3-505054503030}",
+    "Credential validation": "{0cce923f-69ae-11d9-bed3-505054503030}",
+    "Kerberos": "{0cce9242-69ae-11d9-bed3-505054503030}",
+    "User account management": "{0cce9235-69ae-11d9-bed3-505054503030}",
+    "Security group management": "{0cce9237-69ae-11d9-bed3-505054503030}",
+    "Audit policy change": "{0cce922f-69ae-11d9-bed3-505054503030}",
+    "Detailed file share": "{0cce9244-69ae-11d9-bed3-505054503030}",
+    "Registry": "{0cce921e-69ae-11d9-bed3-505054503030}",
+    "File system": "{0cce921d-69ae-11d9-bed3-505054503030}",
+}
+
+AUDIT_OFF = re.compile(
+    r"^(no auditing|aucun audit|pas d.audit|keine überwachung|sin auditoría|nessun controllo|)$", re.I)
 
 
 def parse_channels(json_text: str) -> dict[str, dict]:
@@ -625,6 +643,7 @@ def parse_auditpol(csv_text: str) -> dict[str, str]:
         subcategory, inclusion = parts[2], parts[4]
         if subcategory:
             settings[subcategory.lower()] = inclusion
+            settings[parts[3].lower()] = inclusion
     return settings
 
 
@@ -681,22 +700,23 @@ def audit_coverage(channels: dict[str, dict], inventory: dict[str, dict],
     audit_rows: list[dict] = []
     for names, label, importance in AUDIT_SUBCATEGORIES:
         weight = IMPORTANCE_WEIGHT[importance]
-        value = ""
+        value = audit.get(AUDIT_GUIDS[label])
         for name in names:
-            if name.lower() in audit:
-                value = audit[name.lower()]
-                break
-        if not audit:
-            state = "unknown"
+            if value is None:
+                value = audit.get(name.lower())
+        # Not in the output is not "disabled": on a Windows in another
+        # language, every subcategory used to be reported as switched off.
+        if value is None:
+            state, value = "unknown", ""
         elif AUDIT_OFF.match(value.strip()):
             state = "disabled"
         else:
             state = value.strip()
         audit_rows.append({"label": label, "importance": importance,
                            "state": state, "raw": value})
-        if audit:
+        if state != "unknown":
             possible += weight
-            if state not in ("disabled", "unknown"):
+            if state != "disabled":
                 obtained += weight
 
     score = round(100 * obtained / possible) if possible else 0

@@ -21,6 +21,9 @@ import httpx
 VT_URL = "https://www.virustotal.com/api/v3"
 ABUSE_URL = "https://api.abuseipdb.com/api/v2/check"
 
+# A verdict ages: an address clean last month may be listed today.
+CACHE_DAYS = 7
+
 
 class Enricher:
     def __init__(
@@ -36,10 +39,15 @@ class Enricher:
         self.cache_path = cache_path
         self.cache: dict[str, dict] = {}
         self._last_vt = 0.0
+        # Service -> why it is out for the rest of this run.
+        self.stopped: dict[str, str] = {}
+        self._quota_hits = 0
         if cache_path and cache_path.exists():
             try:
                 self.cache = json.loads(cache_path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+            except (ValueError, OSError):
+                self.cache = {}
+            if not isinstance(self.cache, dict):
                 self.cache = {}
 
     # -- helpers ----------------------------------------------------------
@@ -58,6 +66,23 @@ class Enricher:
             await asyncio.sleep(wait)
         self._last_vt = time.monotonic()
 
+    def _stop(self, service: str, reason: str) -> dict:
+        """A rejected key or an exhausted quota will not fix itself on the next
+        indicator: stop asking instead of waiting 15 s for each refusal."""
+        self.stopped[service] = reason
+        return {"error": reason}
+
+    def _known(self, key: str) -> dict:
+        """Cached answers still usable. Errors never are: versions up to 2.0.1
+        stored them, and an indicator refused once was never checked again."""
+        entry = self.cache.get(key)
+        if not isinstance(entry, dict):
+            return {}
+        if time.time() - (entry.get("checked_at") or 0) > CACHE_DAYS * 86400:
+            return {}
+        return {name: entry[name] for name in ("virustotal", "abuseipdb")
+                if isinstance(entry.get(name), dict) and not entry[name].get("error")}
+
     # -- calls ------------------------------------------------------------
     async def _virustotal(self, client: httpx.AsyncClient, kind: str, value: str) -> dict | None:
         if not self.vt_key:
@@ -71,6 +96,8 @@ class Enricher:
         }.get(kind)
         if not endpoint:
             return None
+        if "virustotal" in self.stopped:
+            return {"error": self.stopped["virustotal"]}
 
         await self._vt_throttle()
         try:
@@ -80,14 +107,23 @@ class Enricher:
 
         if response.status_code == 404:
             return {"found": False}
-        if response.status_code == 401:
-            return {"error": "VirusTotal key rejected"}
+        if response.status_code in (401, 403):
+            return self._stop("virustotal", "VirusTotal key rejected")
         if response.status_code == 429:
+            # Per-minute limits pass; three refusals in a row at this pace
+            # mean the daily quota is gone.
+            self._quota_hits += 1
+            if self._quota_hits >= 3:
+                return self._stop("virustotal", "VirusTotal quota reached")
             return {"error": "VirusTotal quota reached"}
+        self._quota_hits = 0
         if response.status_code >= 400:
             return {"error": f"VirusTotal HTTP {response.status_code}"}
 
-        attributes = response.json().get("data", {}).get("attributes", {})
+        try:
+            attributes = response.json()["data"]["attributes"]
+        except (ValueError, KeyError, TypeError):
+            return {"error": "VirusTotal answer unreadable"}
         stats = attributes.get("last_analysis_stats", {})
         return {
             "found": True,
@@ -107,6 +143,8 @@ class Enricher:
     async def _abuseipdb(self, client: httpx.AsyncClient, value: str) -> dict | None:
         if not self.abuse_key:
             return None
+        if "abuseipdb" in self.stopped:
+            return {"error": self.stopped["abuseipdb"]}
         try:
             response = await client.get(
                 ABUSE_URL,
@@ -116,14 +154,18 @@ class Enricher:
         except httpx.HTTPError as exc:
             return {"error": f"AbuseIPDB unreachable: {exc.__class__.__name__}"}
 
-        if response.status_code == 401:
-            return {"error": "AbuseIPDB key rejected"}
+        if response.status_code in (401, 403):
+            return self._stop("abuseipdb", "AbuseIPDB key rejected")
         if response.status_code == 429:
-            return {"error": "AbuseIPDB quota reached"}
+            return self._stop("abuseipdb", "AbuseIPDB quota reached")
         if response.status_code >= 400:
             return {"error": f"AbuseIPDB HTTP {response.status_code}"}
 
-        data = response.json().get("data", {})
+        try:
+            data = response.json()["data"]
+            data.get
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return {"error": "AbuseIPDB answer unreadable"}
         return {
             "score": data.get("abuseConfidenceScore", 0),
             "reports": data.get("totalReports", 0),
@@ -145,35 +187,48 @@ class Enricher:
         if not selection:
             return []
 
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            for index, ioc in enumerate(selection, start=1):
-                key = f"{ioc['type']}:{ioc['value']}"
-                if key in self.cache:
-                    ioc["enrichment"] = self.cache[key]
-                else:
-                    result: dict = {}
-                    vt = await self._virustotal(client, ioc["type"], ioc["value"])
-                    if vt is not None:
-                        result["virustotal"] = vt
-                    if ioc["type"] == "ip":
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                for index, ioc in enumerate(selection, start=1):
+                    key = f"{ioc['type']}:{ioc['value']}"
+                    # Per service: a key added since the last run completes the
+                    # entry instead of being ignored.
+                    result = self._known(key)
+                    fresh = False
+                    if "virustotal" not in result:
+                        vt = await self._virustotal(client, ioc["type"], ioc["value"])
+                        if vt is not None:
+                            result["virustotal"], fresh = vt, True
+                    if ioc["type"] == "ip" and "abuseipdb" not in result:
                         abuse = await self._abuseipdb(client, ioc["value"])
                         if abuse is not None:
-                            result["abuseipdb"] = abuse
-                    result["checked_at"] = time.time()
-                    self.cache[key] = result
+                            result["abuseipdb"], fresh = abuse, True
                     ioc["enrichment"] = result
-                ioc["threat"] = threat_level(ioc)
-                if on_progress:
-                    on_progress(index, len(selection), ioc)
-        self._save()
+                    ioc["threat"] = threat_level(ioc)
+                    keep = {k: v for k, v in result.items() if not v.get("error")}
+                    if fresh and keep:
+                        self.cache[key] = {**keep, "checked_at": time.time()}
+                    if on_progress:
+                        on_progress(index, len(selection), ioc)
+        finally:
+            # Also when the analyst stops: at four requests a minute, what was
+            # already checked is worth keeping.
+            self._save()
         return selection
 
 
 def threat_level(ioc: dict) -> str:
-    """Short, readable verdict derived from both sources."""
+    """Short, readable verdict derived from both sources.
+
+    "clean" means a service knows the indicator and has nothing against it. A
+    rejected key, an exhausted quota or an unreachable service is "unchecked":
+    calling it clean told the analyst a C2 address was safe.
+    """
     data = ioc.get("enrichment") or {}
     vt = data.get("virustotal") or {}
     abuse = data.get("abuseipdb") or {}
+    vt = {} if vt.get("error") else vt
+    abuse = {} if abuse.get("error") else abuse
 
     malicious = vt.get("malicious", 0) or 0
     suspicious = vt.get("suspicious", 0) or 0

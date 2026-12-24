@@ -26,6 +26,8 @@ hiddenimports = (
     # Remote triage: WinRM client and its authentication back-ends.
     + collect_submodules("pypsrp")
     + collect_submodules("spnego")
+    # Optional codec of dissect, imported inside a try: zstd QCOW2 images.
+    + (collect_submodules("backports.zstd") if sys.version_info < (3, 14) else [])
     + ["dfirconsole.preflight", "dfirconsole.server", "dfirconsole.cli"]
 )
 

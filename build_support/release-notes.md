@@ -1,3 +1,49 @@
+## 2.1.0 — full review
+
+Every step was tested again with the real Hayabusa, over a real WinRM session
+and on every disk image format. Upgrading is recommended.
+
+**Check reports made with 2.0.1**
+- With Hayabusa 4, a second case in the same workspace could be analysed from
+  the first case's timeline: Hayabusa refuses to overwrite its output but exits
+  without an error. If you ran several cases in one folder, compare the host
+  names in those reports with the real hosts.
+- An indicator could be marked "clean" when VirusTotal or AbuseIPDB had refused
+  the key, reached its quota or not answered. It is now "unchecked", and it is
+  asked again on the next run.
+
+**Collection and tooling**
+- A failed collection no longer reuses an old archive, and logs from two hosts
+  are no longer mixed. Earlier results are renamed, never deleted.
+- A program found in a disk image can no longer be picked up and run as CyLR,
+  Hayabusa or THOR.
+- With a folder of logs, the accounts and connections of the analyst's own
+  workstation no longer count as evidence.
+- A THOR scan that did not run (expired licence, for instance) is reported as
+  such, not as "0 alerts".
+
+**Disk images**
+- E01 and S01 images are checked: missing segments, block checksums, and the
+  acquisition MD5 (compared in full up to 4 GB). A damaged or incomplete image
+  is shown in the step, the log, the manifest and the report.
+- S01 images and zstd-compressed QCOW2 images now open. EnCase 7 `.Ex01` is not
+  readable: export it as E01.
+- One unreadable file no longer stops the whole extraction.
+
+**Remote hosts**
+- Stop now ends CyLR on the target before removing the folder, and the removal
+  is checked instead of assumed.
+- A dropped connection resumes the transfer where it stopped.
+
+**Also**
+- Runs on Python 3.10 and 3.11 again.
+- Large timelines are read about ten times faster.
+- The activity chart covers the whole period of the logs.
+- Audit policy is read correctly on a Windows in any language.
+- Text typed in Settings is kept when a run ends.
+
+---
+
 ## 2.0.1 — remote triage fixes
 
 Remote triage could read things from your own workstation instead of the
