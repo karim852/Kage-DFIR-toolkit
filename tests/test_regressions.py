@@ -956,3 +956,9 @@ def test_the_score_travels_as_soon_as_an_address_is_known(tmp_path: Path) -> Non
     case._rescore()
     event = queue.get_nowait()
     assert event["kind"] == "score" and event["risk_score"] == case.report["risk_score"]
+
+
+def test_a_file_without_a_date_does_not_stop_the_extraction() -> None:
+    """Seen on Windows, where datetime.fromtimestamp() refuses dates before 1970."""
+    assert image._unix_time(-11644473600) == "1601-01-01T00:00:00+00:00"
+    assert image._unix_time(0).startswith("1970") and image._unix_time(1e18) == ""

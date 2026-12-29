@@ -5,7 +5,7 @@
 <p align="center">
 <img src="https://img.shields.io/badge/Python-3.10+-3b82f6?style=flat-square&logo=python&logoColor=white">
 <img src="https://img.shields.io/badge/Steps-12-22c55e?style=flat-square">
-<img src="https://img.shields.io/badge/Tests-294_+_6_browser_runs-22c55e?style=flat-square">
+<img src="https://img.shields.io/badge/Tests-296_+_6_browser_runs-22c55e?style=flat-square">
 <img src="https://img.shields.io/badge/API_Key-Optional-22c55e?style=flat-square">
 <img src="https://img.shields.io/badge/Platform-Windows-0ea5e9?style=flat-square">
 <img src="https://img.shields.io/badge/Remote-WinRM-8b5cf6?style=flat-square">
@@ -719,7 +719,7 @@ verdict rests on about half the available information — and the report says so
 ![Files](docs/files.jpg)
 
 The `$MFT` holds one record per file that is, or was, on the disk. Kage reads
-every one of them, in seconds.
+every one of them: about a minute for a disk of 1.4 million files.
 
 **Files that deserve a look**
 
@@ -1018,7 +1018,7 @@ kage.exe --version                     print the version
 
 python preflight.py D:\CASE42          check another workspace
 
-python -m pytest tests/ -q             294 tests, disk images and remote hosts included
+python -m pytest tests/ -q             296 tests, disk images and remote hosts included
 python tests/ui_check.py               browser: full chain, reading pane
 python tests/ui_nav.py                 browser: navigation, counts, histogram
 python tests/ui_flood.py               browser: 6000 log lines at once

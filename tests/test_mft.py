@@ -231,3 +231,22 @@ def test_command_line_reads_an_image(tmp_path: Path, monkeypatch, capsys) -> Non
         cli.main(["--mft", str(FIXTURE)])
     assert stop.value.code == 0
     assert "stage.ps1" in capsys.readouterr().out and list(tmp_path.glob("*-mft.csv"))
+
+
+def test_names_met_on_a_real_server_are_not_alarms(tmp_path: Path) -> None:
+    """All of these were flagged on a Windows Server with 1.4 million files."""
+    disk = MftBuilder()
+    honest = ["Program Files\\VS\\SharpCompress.dll", "Program Files\\VS\\SharpVectors.Core.dll",
+              "Modules\\Az\\Invoke-AzCdnCommit.ps1", "npm\\lib\\invoke-nx-generator.js",
+              "Windows\\Temp\\Kage-CASE-1\\CyLR.exe"]
+    for path in honest:
+        disk.add(path, size=9000, born=NOW)
+    for index in range(40):
+        disk.add(f"Shares\\p{index}\\README.txt", content=b"hello", born=NOW)
+    for index in range(150):
+        disk.add(f"Program Files\\Edge\\v{index}\\Logo.png.DATA", size=900, born=NOW)
+    disk.add("Users\\bob\\Desktop\\SharpHound.exe", size=9000, born=NOW)
+    disk.add("Users\\bob\\Desktop\\Invoke-Mimikatz.ps1", size=9000, born=NOW)
+    result, _ = read(disk, tmp_path)
+    assert sorted(flagged(result)) == ["C:\\Users\\bob\\Desktop\\Invoke-Mimikatz.ps1",
+                                       "C:\\Users\\bob\\Desktop\\SharpHound.exe"]

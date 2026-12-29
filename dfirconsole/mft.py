@@ -253,10 +253,16 @@ SERVICING = re.compile(
 SYSTEM_FOLDER = re.compile(r"^.:\\Windows\\(?:System32|SysWOW64|[^\\]+$)", re.I)
 
 ATTACK_TOOLS = re.compile(
-    r"^(?:mimikatz|mimilib|mimidrv|kiwi_|rubeus|seatbelt|sharphound|bloodhound|azurehound|sharp[a-z]+"
+    r"^(?:mimikatz|mimilib|mimidrv|kiwi_|rubeus|seatbelt|bloodhound|azurehound"
+    # By full name: SharpCompress, SharpZipLib or SharpVectors are honest libraries.
+    r"|sharp(?:hound|dpapi|up|view|chrome|chromium|roast|wmi|exec|katz|secdump|shares|gpoabuse|ersist"
+    r"|spray|edrchecker|sploit|rdp|sccm|token|sniper|laps|blackout|mapexec|allowedtoact)(?=[._-]|\d|$)"
     r"|lazagne|nanodump|safetykatz|winpeas|kerbrute|certify|whisker|crackmapexec|netexec|nxc"
     r"|secretsdump|gsecdump|pwdump|fgdump|wce(?:32|64)?\.|juicypotato|godpotato|sweetpotato"
-    r"|roguepotato|badpotato|efspotato|printspoofer|powerview|powerup|powersploit|invoke-|chisel"
+    r"|roguepotato|badpotato|efspotato|printspoofer|powerview|powerup|powersploit|chisel"
+    r"|invoke-(?:mimikatz|kerberoast|bloodhound|powershelltcp|sharp|rubeus|smbexec|wmiexec|psexec|thehash"
+    r"|dcsync|inveigh|ninjacopy|reflectivepe|shellcode|dllinjection|tokenmanip|portscan|phant0m|sessiongopher"
+    r"|obfuscation|allchecks|privesc|winenum|credentialinjection|userhunter|sharefinder|spray|domainpassword)"
     r"|ligolo|beacon[._]|meterpreter|inveigh|adexplorersnapshot|dumpert|pypykatz|snaffler)", re.I)
 DUAL_USE_TOOLS = re.compile(
     r"^(?:psexec|psexesvc|paexec|procdump|nc(?:32|64)?\.exe|ncat\.exe|netcat|ngrok|plink\.exe"
@@ -280,6 +286,11 @@ WEB_DROP = re.compile(r"\\(?:aspnet_client|owa\\auth|ecp\\auth|layouts|uploads?|
 DISGUISED = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|txt|jpe?g|png|csv|zip|html?)\s*"
                        r"\.(?:exe|scr|com|pif|bat|cmd|js|jse|vbs|vbe|hta|lnk|ps1)$", re.I)
 REVERSED_TEXT = re.compile("[\u202a-\u202e\u2066-\u2069]")
+# Applications and libraries come with thousands of readme and data files. What
+# ransomware locks is what people work on.
+SHIPPED = re.compile(r"^.:\\(?:Windows|Program Files(?: \(x86\))?|ProgramData)\\|\\node_modules\\"
+                     r"|\\AppData\\|\\site-packages\\", re.I)
+PLAIN_README = re.compile(r"^readme\.(?:txt|html?|rtf)$", re.I)
 RANSOM_NOTE = re.compile(r"(?:readme|read_me|restore|recover|decrypt|how[_ -]?to|ransom|unlock|help_)"
                          r".*\.(?:txt|html?|hta|rtf)$", re.I)
 
@@ -325,11 +336,17 @@ def _credential_copy(path: str, name: str) -> str:
     return ""
 
 
+# What Kage itself puts on a remote host while it collects.
+OWN_FILES = re.compile(r"\\Windows\\Temp\\Kage-[^\\]+\\", re.I)
+
+
 def assess(path: str, name: str, *, folder: bool, deleted: bool,
            times: tuple[int, int, int, int] | None, named: tuple[int, int, int, int],
            streams: list[tuple[str, int, bytes]], zone: str) -> list[tuple[str, str, str]]:
     """(reason, risk, sentence) for everything unusual about one entry."""
     found: list[tuple[str, str, str]] = []
+    if OWN_FILES.search(path):
+        return found
     extension = _extension(name)
     runnable = not folder and extension in RUNNABLE
     servicing = bool(SERVICING.match(path))
@@ -470,8 +487,12 @@ def _worth_reading(path: str, extension: str, deleted: bool) -> bool:
         return "\\windows\\temp\\" in path.lower()
     if deleted:
         return True
+    # Present files can be opened anyway: only the ones in people's folders,
+    # odd places and web sites are worth a line.
+    if re.search(r"\\AppData\\Local\\(?!Temp\\)|\\\.[^\\]+\\", path, re.I):
+        return False
     return (extension in SCRIPTS | WEB_SCRIPT | {".txt", ".rdp"}
-            and not re.search(r"\\AppData\\Local\\(?!Temp\\)", path, re.I))
+            and bool(re.match(r"^.:\\Users\\", path, re.I) or ODD_FOLDER.match(path) or WEB_ROOT.search(path)))
 
 
 def artefacts_of(path: str, name: str, *, folder: bool, deleted: bool, details: "_Details",
@@ -662,8 +683,8 @@ def analyse(path: Path, destination: Path, drive: str = "C:", progress: Progress
                 if web:
                     web_days[entry["name_created"][:10]] += 1
                     web_pages.append(entry)
-                if not folder:
-                    if RANSOM_NOTE.search(name):
+                if not folder and not SHIPPED.search(full):
+                    if RANSOM_NOTE.search(name) and not PLAIN_README.match(name):
                         notes.setdefault(name.lower(), set()).add(full.rsplit("\\", 1)[0])
                         example.setdefault(name.lower(), full)
                     parts = name.lower().rsplit(".", 2)

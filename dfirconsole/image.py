@@ -20,7 +20,7 @@ import logging
 import re
 import struct
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -389,6 +389,15 @@ def _iso(value) -> str:
     return str(value)
 
 
+def _unix_time(seconds: float) -> str:
+    """Windows refuses fromtimestamp() before 1970, and a file without a date
+    (0 in NTFS is the year 1601) ended the whole extraction there."""
+    try:
+        return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)).isoformat()
+    except (OverflowError, ValueError):
+        return ""
+
+
 def _filetime(raw: bytes, offset: int) -> str:
     if len(raw) < offset + 8:
         return ""
@@ -755,8 +764,7 @@ def extract(target, destination: Path, files_budget_mb: int = 1024,
             "extracted_to": relative_dest.replace("\\", "/"),
             "size": size,
             "sha256": digest,
-            "modified": _iso(datetime.fromtimestamp(stat.st_mtime, timezone.utc))
-            if stat else "",
+            "modified": _unix_time(stat.st_mtime) if stat else "",
         })
         return True
 
