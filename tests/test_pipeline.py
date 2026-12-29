@@ -218,7 +218,7 @@ def test_http_api(tmp_path: Path, monkeypatch) -> None:
         assert client.get("/").status_code == 200
 
         state = client.get("/api/state").json()
-        assert len(state["steps"]) == 11
+        assert len(state["steps"]) == 12
         assert state["settings"]["keys"]["virustotal"] is False
         assert "virustotal_key" not in state["settings"]  # no secret exposed
 

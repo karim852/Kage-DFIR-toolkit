@@ -31,6 +31,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="administrator account of the remote host (DOMAIN\\user or "
                              ".\\user); empty = the current Windows session. The password "
                              "is asked once, or read from KAGE_REMOTE_PASSWORD")
+    parser.add_argument("--open", metavar="FILE",
+                        help="open a case saved on another computer (.kage)")
+    parser.add_argument("--mft", metavar="FILE",
+                        help="read an $MFT file, or the $MFT of a disk image, print what deserves a "
+                             "look, write every entry to a CSV here, and exit")
     parser.add_argument("--check", action="store_true",
                         help="check the environment (rights, tools, keys) and exit")
     parser.add_argument("--version", action="store_true", help="print the version and exit")
@@ -53,6 +58,40 @@ def _safe_console() -> None:
             pass
 
 
+def _read_mft(source: Path) -> int:
+    """`--mft`: the file table alone, without the console."""
+    import tempfile
+
+    from . import image, mft
+
+    if not source.is_file():
+        print(f"File not found: {source.resolve()}", file=sys.stderr)
+        return 2
+    destination = Path.cwd() / f"{source.name.strip('$') or 'MFT'}-mft.csv"
+    with tempfile.TemporaryDirectory(prefix="kage-mft-") as work:
+        table = source
+        try:
+            with open(source, "rb") as handle:
+                raw = handle.read(4) == b"FILE"
+            if not raw:
+                target = image.open_image(source)
+                table = Path(work) / "MFT"
+                image._copy(target.fs.path("sysvol/$MFT"), table)
+            result = mft.analyse(table, destination, progress=print)
+        except (mft.MftError, image.ImageError, OSError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    print()
+    for finding in result["findings"][:40]:
+        print(f"  {finding['risk']:6}  {finding['path']}\n          {'; '.join(finding['why'])}")
+    print()
+    for group in result["artefacts"]:
+        if group["total"]:
+            print(f"  {group['total']:6}  {group['title']}")
+    print(f"\nEvery entry: {destination}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     _safe_console()
     parser = build_parser()
@@ -67,6 +106,12 @@ def main(argv: list[str] | None = None) -> None:
         from .preflight import main as preflight
 
         raise SystemExit(preflight([]))
+    if args.mft:
+        raise SystemExit(_read_mft(Path(args.mft).expanduser()))
+    if args.open and not Path(args.open).expanduser().is_file():
+        parser.error(f"case file not found: {Path(args.open).expanduser().resolve()}")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
     if args.image and args.remote:
         parser.error("choose --image or --remote, not both")
     if args.image and not Path(args.image).expanduser().is_file():

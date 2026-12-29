@@ -6,7 +6,7 @@
   "logs_source": "collector",
   "cylr_args": "-v",
   "yara_path": "",
-  "thor_args": "--nocsv",
+  "thor_args": "--intense --allfiles --nocsv",
   "thor_timeout_min": 0,
   "ai_provider": "anthropic",
   "ai_base_url": "",

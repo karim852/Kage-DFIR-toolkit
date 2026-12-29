@@ -20,7 +20,7 @@ import logging
 import re
 import struct
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
@@ -389,6 +389,15 @@ def _iso(value) -> str:
     return str(value)
 
 
+def _unix_time(seconds: float) -> str:
+    """Windows refuses fromtimestamp() before 1970, and a file without a date
+    (0 in NTFS is the year 1601) ended the whole extraction there."""
+    try:
+        return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)).isoformat()
+    except (OverflowError, ValueError):
+        return ""
+
+
 def _filetime(raw: bytes, offset: int) -> str:
     if len(raw) < offset + 8:
         return ""
@@ -699,9 +708,14 @@ def _expand(target, pattern: str):
     return paths
 
 
+class Interrupted(Exception):
+    """The analyst pressed Stop during the extraction."""
+
+
 def extract(target, destination: Path, files_budget_mb: int = 1024,
             extra_roots: list[str] | None = None,
-            progress: Progress | None = None) -> dict:
+            progress: Progress | None = None,
+            stopped: Callable[[], bool] = lambda: False) -> dict:
     """Pull logs, hives and executable content out of the image.
 
     Returns a manifest: every extracted file with its path in the image, its
@@ -710,7 +724,7 @@ def extract(target, destination: Path, files_budget_mb: int = 1024,
     say = progress or (lambda message, level="info": None)
     destination.mkdir(parents=True, exist_ok=True)
     manifest: list[dict] = []
-    counts = {"logs": 0, "hives": 0, "prefetch": 0, "files": 0, "skipped": 0,
+    counts = {"logs": 0, "hives": 0, "prefetch": 0, "mft": 0, "files": 0, "skipped": 0,
               "failed": 0, "incomplete": 0}
 
     ewf = getattr(_ewf_disk(target), "ewf", None)
@@ -719,6 +733,8 @@ def extract(target, destination: Path, files_budget_mb: int = 1024,
         """Copy one file. One that cannot be copied is recorded and skipped: a
         bad sector, a name Windows refuses, or the antivirus blocking a sample
         used to end the whole extraction."""
+        if stopped():
+            raise Interrupted
         if ewf is not None:
             ewf.kage_touched.clear()
         try:
@@ -748,8 +764,7 @@ def extract(target, destination: Path, files_budget_mb: int = 1024,
             "extracted_to": relative_dest.replace("\\", "/"),
             "size": size,
             "sha256": digest,
-            "modified": _iso(datetime.fromtimestamp(stat.st_mtime, timezone.utc))
-            if stat else "",
+            "modified": _unix_time(stat.st_mtime) if stat else "",
         })
         return True
 
@@ -775,6 +790,13 @@ def extract(target, destination: Path, files_budget_mb: int = 1024,
             counts["hives"] += take(ntuser, f"Registry/Users/{profile.name}/NTUSER.DAT",
                                     "registry hive")
     say(f"{counts['hives']} registry hive(s) extracted.", "ok")
+
+    # -- the file table: every file there is, or was
+    table = target.fs.path("sysvol/$MFT")
+    if _safe(table.exists, False):
+        counts["mft"] = int(take(table, "MFT/$MFT", "file table"))
+        say(f"$MFT extracted ({manifest[-1]['size'] / 1024 ** 2:.1f} MB)." if counts["mft"]
+            else "$MFT not extracted.", "ok" if counts["mft"] else "warn")
 
     # -- prefetch: small, and proof of execution
     prefetch = target.fs.path("sysvol/Windows/Prefetch")

@@ -1,3 +1,43 @@
+## 2.2.0 — the $MFT, and cases you can carry
+
+**Added**
+- **Files page.** Kage reads the `$MFT` and shows deleted files, faked dates,
+  known attack tools, hidden streams, web shells, programs run, documents
+  opened, the Recycle Bin with original paths, downloads with their address,
+  scheduled tasks, remote access tools, and the text of small deleted scripts.
+  Search every file of the disk, or export the whole table to CSV.
+- `$MFT` extraction from CyLR archives, remote hosts, disk images and the live
+  disk, plus `kage --mft <file>` for one extracted by another tool.
+- **Save case / Open case.** One `.kage` file opens the same dashboard on
+  another computer. Every run saves it in `output\` as well.
+- Hayabusa updates itself when a newer version is out.
+- Alerts show the machine, and the search covers event IDs and machine names.
+
+**Changed**
+- THOR Lite runs with `--intense --allfiles` by default.
+
+**Fixed**
+- The 291 Hayabusa rules based on file and registry auditing are on again with
+  Hayabusa 4.6, the NemesIIS ones included.
+- Without Internet, a failed rule update no longer stops the chain when rules
+  are already there.
+- A folder of logs is read with all its sub-folders.
+- Run uses the settings on screen, saved or not.
+- A double click or Enter on a tick box no longer starts a step.
+- Stop ends the extraction of a disk image at once.
+- Ctrl+C closes Kage even with a browser tab open.
+- Reset, and renaming a case that has results, ask first.
+- The newest Hayabusa in the folder is used, and a file emptied by an antivirus
+  is no longer reported as present.
+- The full log scrolls and follows, the score moves during the enrichment, and
+  every button says so when Kage does not answer.
+- A wrong value in `config.json` no longer prevents Kage from starting.
+- Saved API keys can be removed from Settings.
+- Text is larger and easier to read, and the whole interface works from the
+  keyboard.
+
+---
+
 ## 2.1.0 — full review
 
 Every step was tested again with the real Hayabusa, over a real WinRM session

@@ -32,7 +32,9 @@
     <button class="btn btn--primary" id="btnRun">Run the chain</button>
     <button class="btn" id="btnStop" disabled>Stop</button>
     <button class="btn" id="btnReset">Reset</button>
-    <button class="btn" id="btnSettings" aria-expanded="false">Settings</button>
+    <button class="btn" id="btnOpenCase" title="Open a case saved on another computer (.kage)">Open case</button>
+    <input type="file" id="caseFile" accept=".kage" hidden>
+    <button class="btn" id="btnSettings" aria-expanded="false" aria-controls="drawer">Settings</button>
   </div>
 </header>
 
@@ -41,11 +43,14 @@
   <a class="nav__item" href="/alerts" data-route="/alerts">Alerts<span class="nav__n" id="nAlerts">0</span></a>
   <a class="nav__item" href="/indicators" data-route="/indicators">Indicators<span class="nav__n" id="nIocs">0</span></a>
   <a class="nav__item" href="/system" data-route="/system">System<span class="nav__n" id="nSystem">0</span></a>
+  <a class="nav__item" href="/files" data-route="/files">Files<span class="nav__n" id="nFiles">0</span></a>
   <a class="nav__item" href="/yara" data-route="/yara">YARA<span class="nav__n" id="nYara">0</span></a>
   <a class="nav__item" href="/attack" data-route="/attack">ATT&amp;CK</a>
   <a class="nav__item" href="/summary" data-route="/summary">Summary</a>
   <a class="nav__item" href="/log" data-route="/log">Log</a>
 </nav>
+
+<p class="banner" id="importedBanner" hidden></p>
 
 <section class="drawer" id="drawer" hidden>
   <div class="drawer__grid">
@@ -78,11 +83,11 @@
     </label>
     <label>Evidence source
       <select id="setLogsSource">
-        <option value="collector">Live host — collection with CyLR</option>
-        <option value="remote">Remote host — CyLR over WinRM</option>
-        <option value="image">Disk image — E01, VMDK, VHDX, QCOW2, raw…</option>
-        <option value="live">Live host — logs read in place</option>
-        <option value="custom">Log folder of your choosing</option>
+        <option value="collector">This machine (CyLR)</option>
+        <option value="remote">Remote host (WinRM)</option>
+        <option value="image">Disk image</option>
+        <option value="live">This machine, logs only</option>
+        <option value="custom">Log folder</option>
       </select>
     </label>
     <label data-source="remote">Remote host <span class="opt">name or IP of the Windows host</span>
@@ -108,17 +113,20 @@
     <label data-source="image">Executables to extract <span class="opt">MB, for the YARA scan</span>
       <input id="setImageBudget" type="number" min="0" max="65536" step="256">
     </label>
-    <label data-source="custom">Log folder
+    <label data-source="custom">Log folder <span class="opt">sub-folders included</span>
       <input id="setLogsPath" type="text" spellcheck="false" placeholder="D:\collection\Logs">
     </label>
     <label data-source="collector remote">CyLR arguments <span class="opt">--force-native if raw NTFS fails</span>
       <input id="setCylrArgs" type="text" spellcheck="false" placeholder="-v">
     </label>
+    <label>$MFT file <span class="opt">empty = the one in the evidence</span>
+      <input id="setMftPath" type="text" spellcheck="false" placeholder="D:\collection\C\$MFT">
+    </label>
     <label>YARA scan folder <span class="opt">empty = collected artefacts</span>
       <input id="setYaraPath" type="text" spellcheck="false" placeholder="C:\ or C:\Users\target">
     </label>
     <label>THOR Lite arguments
-      <input id="setThorArgs" type="text" spellcheck="false" placeholder="--nocsv">
+      <input id="setThorArgs" type="text" spellcheck="false" placeholder="--intense --allfiles --nocsv">
     </label>
     <label>THOR time limit <span class="opt">minutes — 0 = unlimited</span>
       <input id="setThorTimeout" type="number" min="0" max="1440" step="5">
@@ -134,6 +142,7 @@
   <div class="drawer__foot">
     <p class="drawer__note">Keys can be set once and for all in <code id="keyfilePath">apikeys.env</code> <span id="keyfileState"></span> — no need to retype them. They are never sent back to the browser.</p>
     <span class="drawer__error" id="settingsError" role="alert" hidden></span>
+    <button class="btn" id="btnCancelSettings">Cancel</button>
     <button class="btn btn--primary" id="btnSaveSettings">Save</button>
   </div>
 </section>
@@ -143,7 +152,7 @@
   <aside class="chain" aria-label="Chain of custody">
     <h2 class="eyebrow">Chain of custody</h2>
     <ol class="chain__list" id="chainList"></ol>
-    <p class="chain__note">Tick a step to include it in the next run. Double-click a tag to replay that step alone.</p>
+    <p class="chain__note">Tick a step to include it in the next run. The ↻ button runs that step alone.</p>
   </aside>
 
   <section class="work" id="work">
@@ -170,6 +179,7 @@
           <a class="btn btn--ghost is-off" id="btnHtml" href="/api/report.html" target="_blank" rel="noopener" aria-disabled="true" tabindex="-1">Report</a>
           <a class="btn btn--ghost is-off" id="btnJson" href="/api/report.json" aria-disabled="true" tabindex="-1">JSON</a>
           <a class="btn btn--ghost" id="btnLog" href="/api/console.log">Log</a>
+          <a class="btn btn--ghost is-off" id="btnSaveCase" href="/api/case/export" aria-disabled="true" tabindex="-1" title="One file with all the results, to open on another computer">Save case</a>
         </div>
       </div>
     </div>
@@ -201,7 +211,7 @@
           <span class="panel__count" id="alertCount">—</span>
         </header>
         <div class="filters">
-          <input type="search" id="alertSearch" placeholder="Filter on rule or detail…" spellcheck="false">
+          <input type="search" id="alertSearch" placeholder="Filter on rule, detail, machine or event ID…" spellcheck="false">
           <div class="chips" id="levelChips"></div>
         </div>
         <div class="filters filters--cat">
@@ -209,7 +219,7 @@
           <div class="chips" id="catChips"></div>
         </div>
         <div class="tablewrap"><table class="grid" id="alertTable">
-          <thead><tr><th>Timestamp (UTC)</th><th>Level</th><th>Family</th><th>Rule</th><th>ID</th><th>Detail</th></tr></thead>
+          <thead><tr><th>Timestamp (UTC)</th><th>Level</th><th>Family</th><th>Rule</th><th>Machine</th><th>ID</th><th>Detail</th></tr></thead>
           <tbody></tbody>
         </table></div>
         <p class="empty" id="alertEmpty">No alert: the timeline has not been analysed yet.</p>
@@ -233,6 +243,61 @@
     <div class="view" data-view="/system" hidden>
       <div class="sysgrid" id="sysgrid"></div>
       <p class="empty" id="sysEmpty">Run the "Capture the system context" step to populate this view.</p>
+    </div>
+
+    <div class="view" data-view="/files" hidden>
+      <p class="empty" id="filesEmpty">Run the "Read the file table ($MFT)" step to see what the disk remembers: deleted files, programs run, faked dates, downloads.</p>
+      <div id="filesBody" hidden>
+        <section class="panel">
+          <header class="panel__head">
+            <h2 class="eyebrow">Files that deserve a look</h2>
+            <span class="panel__count" id="fileCount">—</span>
+          </header>
+          <p class="panel__intro" id="filesIntro"></p>
+          <div class="filters">
+            <input type="search" id="fileSearch" placeholder="Filter on path or reason…" aria-label="Filter the findings" spellcheck="false">
+            <div class="chips" id="riskChips"></div>
+          </div>
+          <div class="tablewrap"><table class="grid" id="fileTable">
+            <thead><tr><th>Risk</th><th>Created (UTC)</th><th>File</th><th>Why</th><th>Close alert</th></tr></thead>
+            <tbody></tbody>
+          </table></div>
+          <p class="empty" id="fileEmpty" hidden></p>
+        </section>
+
+        <section class="panel">
+          <header class="panel__head">
+            <h2 class="eyebrow">What the disk remembers</h2>
+            <span class="panel__count" id="artefactCount">—</span>
+          </header>
+          <div class="filters"><div class="chips" id="artefactChips"></div></div>
+          <p class="panel__intro" id="artefactAbout"></p>
+          <div class="tablewrap"><table class="grid" id="artefactTable">
+            <thead><tr><th>Date (UTC)</th><th id="artefactColumn">—</th><th>File</th><th>User</th></tr></thead>
+            <tbody></tbody>
+          </table></div>
+          <p class="empty" id="artefactEmpty" hidden>Nothing of this kind in the file table.</p>
+        </section>
+
+        <section class="panel">
+          <header class="panel__head">
+            <h2 class="eyebrow">Search every file of the disk</h2>
+            <a class="btn btn--ghost" href="/api/mft.csv">Every entry (CSV)</a>
+          </header>
+          <form class="filters filters--form" id="mftForm">
+            <label>Words<input type="search" id="mftWords" placeholder="svhost .exe" spellcheck="false"></label>
+            <label>State<select id="mftState"><option value="">present or deleted</option><option value="deleted">deleted</option><option value="present">present</option></select></label>
+            <label>Created from<input type="datetime-local" id="mftSince"></label>
+            <label>to<input type="datetime-local" id="mftUntil"></label>
+            <button class="btn btn--primary" type="submit">Search</button>
+            <span class="panel__count" id="mftCount" role="status"></span>
+          </form>
+          <div class="tablewrap" id="mftResults" hidden><table class="grid" id="mftTable">
+            <thead><tr><th>State</th><th>Created (UTC)</th><th>Modified</th><th>Size</th><th>File</th></tr></thead>
+            <tbody></tbody>
+          </table></div>
+        </section>
+      </div>
     </div>
 
     <div class="view" data-view="/yara" hidden>
@@ -284,6 +349,14 @@
 
   </section>
 </main>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<dialog class="ask" id="ask" aria-labelledby="askTitle">
+  <h2 id="askTitle"></h2>
+  <p id="askText"></p>
+  <div class="ask__buttons" id="askButtons"></div>
+</dialog>
 
 <div class="reader" id="reader" hidden role="dialog" aria-modal="true" aria-label="Detailed analysis">
   <div class="reader__box">

@@ -138,7 +138,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # Sigma rules: the classic trap is that they land wherever update-rules ran.
     candidates = [settings.tools_dir / "rules", settings.root / "rules",
-                  Path(__file__).resolve().parent / "rules", Path.cwd() / "rules"]
+                  Path(__file__).resolve().parent / "rules", Path.cwd() / "rules",
+                  settings.hayabusa_dir / "rules"]
     found = next((c for c in candidates
                   if (c / "hayabusa").is_dir() or (c / "sigma").is_dir()), None)
     check(found is not None, f"Sigma rules{': ' + str(found) if found else ''}",
