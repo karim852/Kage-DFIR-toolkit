@@ -70,7 +70,7 @@ def main() -> int:
     print(f"Remote triage of {host} as {'the current session' if implicit else user}")
     started = time.monotonic()
     steps = ["workspace", "tools", "collect", "system"] if implicit else \
-        ["workspace", "tools", "collect", "system", "timeline", "analyse"]
+        ["workspace", "tools", "collect", "system", "timeline", "analyse", "mft"]
     asyncio.run(case.run(steps))
     elapsed = time.monotonic() - started
 
@@ -108,6 +108,28 @@ def main() -> int:
     if not implicit:
         report = case.report or {}
         check(report.get("total", 0) > 0, f"timeline built: {report.get('total')} events")
+
+        # The $MFT CyLR brought back, against the one read here from the raw
+        # volume: same machine, a few minutes apart.
+        from dfirconsole import mft
+
+        table = case.mft or {}
+        check(table.get("records", 0) > 50_000, f"$MFT of the host: {table.get('records', 0):,} entries, "
+                                                f"{table.get('deleted', 0):,} deleted")
+        copied = mft.read_live(work / "live-mft")
+        live = mft.analyse(copied, work / "live-mft.csv")
+        check(abs(live["records"] - table.get("records", 0)) < live["records"] * 0.05,
+              f"read from the live disk: {live['records']:,} entries")
+        check(mft.search(work / "live-mft.csv", "System32 kernel32.dll", "present")["total"] >= 1,
+              "kernel32.dll found by the search")
+        for group in table.get("artefacts", []):
+            print(f"    {group['total']:6} {group['title']}")
+        print(f"    findings: {table.get('risks')} {table.get('counts')}")
+        for finding in table.get("findings", [])[:25]:
+            print(f"    {finding['risk']:6} {finding['path']} — {'; '.join(finding['why'])}")
+        saved = work / "output" / "WINRM-E2E.kage"
+        check(saved.exists(), f"case file written: {saved.stat().st_size / 1024 ** 2:.1f} MB" if saved.exists()
+              else "case file written")
 
     rate = record.get("size", 0) / 1024 ** 2 / max(elapsed, 1)
     print(f"\n{elapsed:.0f} s for the run, archive {record.get('size', 0) / 1024 ** 2:.1f} MB "

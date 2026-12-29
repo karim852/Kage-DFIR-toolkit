@@ -623,7 +623,12 @@ def evtx_inventory(logs_dir: Path | None) -> dict[str, dict]:
     inventory: dict[str, dict] = {}
     if not logs_dir or not Path(logs_dir).is_dir():
         return inventory
-    for evtx in Path(logs_dir).glob("*.evtx"):
+    folder = Path(logs_dir)
+    # A folder of several collections: same channel, several files. The
+    # largest one stands for the channel.
+    files = list(folder.glob("*.evtx")) or sorted(
+        folder.rglob("*.evtx"), key=lambda p: p.stat().st_size)
+    for evtx in files:
         try:
             size = evtx.stat().st_size
         except OSError:

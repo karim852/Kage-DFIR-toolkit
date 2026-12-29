@@ -789,3 +789,170 @@ def test_sources_compile_on_the_oldest_supported_python() -> None:
             elif token.type == tokenize.STRING and stack:
                 quote = token.string.lstrip("rRfFbBuU")[0]
                 assert quote not in stack, f"{path.name}:{token.start[0]} reuses {quote}"
+
+
+# =========================================================================
+# Second review, on 2.1.0: each of these failed there
+# =========================================================================
+def _hayabusa(folder: Path, name: str, update: int = 0) -> Path:
+    return script(folder / name, f'''
+import sys, pathlib
+args = sys.argv[1:]
+(pathlib.Path(__file__).parent / "calls.txt").open("a").write(" ".join(args) + "\\n")
+if args[:1] == ["update-rules"]:
+    sys.exit({update})
+if args == ["help"]:
+    print("dfir-timeline")
+elif "--help" in args:
+    print("-w, --no-wizard  --rfc-3339  --utc  --profile <P>  -r, --rules  -L, --enable-sacl-rules")
+else:
+    pathlib.Path(args[args.index("-o") + 1]).write_text("Timestamp,RuleTitle,Level\\n")
+''')
+
+
+@posix_only
+def test_auditing_rules_are_asked_for(tmp_path: Path) -> None:
+    case = make_case(tmp_path, logs_path=str(logs_folder(tmp_path / "logs")))
+    tool = _hayabusa(case.settings.hayabusa_dir, "hayabusa-4.6.1-lin-x64-gnu")
+    asyncio.run(case.run(["collect", "timeline"]))
+    command = (tool.parent / "calls.txt").read_text().splitlines()[-1]
+    assert "--enable-sacl-rules" in command and "--no-wizard" in command
+
+
+@posix_only
+def test_no_internet_does_not_stop_the_chain_when_rules_are_there(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    case = make_case(tmp_path)
+    _hayabusa(case.settings.hayabusa_dir, "hayabusa-4.6.1-lin-x64-gnu", update=1)
+    asyncio.run(case.run(["rules"]))
+    assert case.steps["rules"].status == "failed"          # no rule at all: nothing to work with
+    (case.settings.hayabusa_dir / "rules" / "sigma").mkdir(parents=True)
+    asyncio.run(case.run(["rules"]))
+    assert case.steps["rules"].status == "done" and "NOT updated" in case.steps["rules"].message
+
+
+def test_newest_tool_wins_and_an_emptied_one_is_not_present(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    case = make_case(tmp_path)
+    folder = case.settings.hayabusa_dir
+    suffix = "win-x64.exe" if os.name == "nt" else "lin-x64-gnu"
+    (folder / f"hayabusa-4.6.1-{suffix}").write_bytes(b"")
+    assert case.find_hayabusa() is None
+    for version in ("3.6.0", "4.6.1", "4.10.0"):
+        (folder / f"hayabusa-{version}-{suffix}").write_bytes(b"x")
+    assert "4.10.0" in case.find_hayabusa().name
+
+
+def test_hayabusa_is_updated_and_a_failed_update_keeps_the_old_one(tmp_path: Path, monkeypatch) -> None:
+    import io
+
+    monkeypatch.chdir(tmp_path)
+    suffix = "win-x64" if os.name == "nt" else "lin-x64-gnu"
+    program = f"hayabusa-4.6.1-{suffix}" + (".exe" if os.name == "nt" else "")
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive:
+        archive.writestr(program, b"new")
+    broken = [True]
+
+    def answer(request):
+        if "api.github" in request.url.host:
+            return httpx.Response(200, json={"tag_name": "v4.6.1", "assets": [{
+                "name": f"hayabusa-4.6.1-{suffix}.zip", "browser_download_url": "https://dl/h.zip"}]})
+        return httpx.Response(200, content=b"blocked" if broken[0] else packed.getvalue())
+    real = httpx.AsyncClient
+    monkeypatch.setattr(pipeline.httpx, "AsyncClient",
+                        lambda **k: real(transport=httpx.MockTransport(answer), **k))
+    case = make_case(tmp_path)
+    old = case.settings.hayabusa_dir / program.replace("4.6.1", "4.0.0")
+    old.write_bytes(b"old")
+    asyncio.run(case.run(["tools"]))
+    assert case.steps["tools"].status == "done" and case.find_hayabusa() == old
+    broken[0] = False
+    asyncio.run(case.run(["tools"]))
+    assert case.find_hayabusa().name == program
+
+
+def test_every_sub_folder_of_logs_is_analysed(tmp_path: Path) -> None:
+    root = tmp_path / "logs"
+    logs_folder(root / "HOST-A", "Security.evtx", "System.evtx")
+    logs_folder(root / "HOST-B" / "deep", "Security.evtx")
+    case = make_case(tmp_path, logs_path=str(root))
+    asyncio.run(case.run(["collect"]))
+    assert case.logs_dir == root and case.steps["collect"].message.startswith("3 EVTX")
+
+
+def test_stop_ends_the_extraction_of_an_image(tmp_path: Path, monkeypatch) -> None:
+    written: list[float] = []
+
+    def slow(target, destination, budget, roots, progress, stopped=lambda: False):
+        for _ in range(100):
+            if stopped():
+                raise image.Interrupted
+            time.sleep(0.05)
+            written.append(time.time())
+        return {"counts": {}, "manifest": []}
+    for name, value in {"open_image": lambda p: object(), "disk_shortfall": lambda t: "",
+                        "image_fingerprint": lambda p: {"missing": [], "format": "raw", "size": 1},
+                        "describe_host": lambda t, p: {}, "acquisition_check": lambda t, p: {},
+                        "root_listing": lambda t: [], "extract": slow}.items():
+        monkeypatch.setattr(image, name, value)
+
+    async def scenario() -> int:
+        case = make_case(tmp_path, logs_source="image", image_path="disk.E01")
+        case.start(["collect"])
+        await asyncio.sleep(0.4)
+        case.cancel()
+        while case.running:
+            await asyncio.sleep(0.01)
+        count = len(written)
+        await asyncio.sleep(0.4)
+        return len(written) - count
+    assert asyncio.run(scenario()) == 0
+
+
+def test_a_wrong_value_in_the_configuration_does_not_stop_kage(tmp_path: Path, monkeypatch, capsys) -> None:
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"case_name": None, "workspace": 12, "enrich_limit": "abc", "demo_mode": "no",
+                                "logs_source": "nowhere", "analyst": "Sana", "thor_args": "--nocsv"}))
+    monkeypatch.setattr(config, "CONFIG_PATH", path)
+    loaded = Settings.load()
+    assert (loaded.case_name, loaded.enrich_limit, loaded.logs_source) == ("CASE-001", 0, "collector")
+    assert loaded.analyst == "Sana" and "case_name" in capsys.readouterr().err
+    assert loaded.thor_args == "--intense --allfiles --nocsv"      # the old default follows the new one
+
+
+def test_settings_refuse_control_characters_and_long_names_work(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from dfirconsole import server
+
+    with TestClient(server.app) as client:
+        assert client.post("/api/settings", json={"workspace": "/tmp/a\u0000b"}).status_code == 400
+        assert client.post("/api/settings", json={"workspace": str(tmp_path), "case_name": "A" * 5000}).status_code == 200
+        client.post("/api/run", json={"steps": ["workspace"]})
+        assert client.get("/api/console.log").status_code == 200
+        client.post("/api/settings", json={"case_name": "CASE-001"})
+
+
+@pytest.mark.parametrize("host, shown", [("0.0.0.0", "http://127.0.0.1:59872"), ("::1", "http://[::1]:59872")])
+def test_the_printed_address_can_be_opened(tmp_path: Path, monkeypatch, capsys, host, shown) -> None:
+    import types
+
+    import dfirconsole.server as module
+
+    monkeypatch.setattr(module, "settings", Settings(workspace=str(tmp_path)))
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=lambda *a, **k: None))
+    try:
+        module.serve(types.SimpleNamespace(demo=False, image=None, remote=None, host=host, port=59872, browser=False))
+    except OSError:
+        pytest.skip("no IPv6 on this machine")
+    assert shown in capsys.readouterr().out
+
+
+def test_the_score_travels_as_soon_as_an_address_is_known(tmp_path: Path) -> None:
+    case = make_case(tmp_path)
+    case.report = {"iocs": [], "levels": {"high": 3}, "tactics": [], "total": 3, "findings": []}
+    queue = case.bus.subscribe()
+    case._rescore()
+    event = queue.get_nowait()
+    assert event["kind"] == "score" and event["risk_score"] == case.report["risk_score"]

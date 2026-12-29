@@ -217,7 +217,7 @@ try:
             check(ok, f"source {source}: shows {shown or 'no extra field'}")
         page.select_option("#setLogsSource", "collector")
         check(page.input_value("#setThorTimeout") == "0", "THOR time limit shows the real default")
-        check(page.get_attribute("#setThorArgs", "placeholder") == "--nocsv",
+        check(page.get_attribute("#setThorArgs", "placeholder") == "--intense --allfiles --nocsv",
               "THOR placeholder matches the value actually used")
 
         # A refused save must explain itself and keep the drawer open.
@@ -448,6 +448,7 @@ try:
 
         print("\n— Reset —")
         page.click("#btnReset")
+        page.click("#ask [data-answer=true]")     # clearing results asks first
         page.wait_for_timeout(800)
         check(page.inner_text("#scoreValue") == "—", "score cleared")
         check(all(page.inner_text(c) == "0" for c in ("#nAlerts", "#nIocs", "#nSystem", "#nYara")),
@@ -502,6 +503,7 @@ try:
         print("\n— Remote host from the interface —")
         go(page, "/")
         page.click("#btnReset")
+        page.click("#ask [data-answer=true]")     # clearing results asks first
         page.wait_for_timeout(600)
         page.click("#btnSettings")
         page.select_option("#setLogsSource", "remote")

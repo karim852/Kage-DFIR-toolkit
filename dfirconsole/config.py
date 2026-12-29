@@ -168,6 +168,22 @@ def _image_support() -> bool:
     return True
 
 
+THOR_DEFAULT = "--intense --allfiles --nocsv"
+LOG_SOURCES = ("collector", "remote", "image", "live", "custom")
+
+
+def _fits(kind: str, value) -> bool:
+    """Is this value usable for a setting declared as `kind`?"""
+    if kind == "bool":
+        return isinstance(value, bool)
+    if kind == "int":
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return isinstance(value, str) and not CONTROL_CHARACTERS.search(value)
+
+
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+
+
 @dataclass
 class Settings:
     workspace: str = field(default_factory=default_workspace)
@@ -201,14 +217,16 @@ class Settings:
     # Size budget for executables pulled out of an image for the YARA scan.
     image_files_mb: int = 1024
     cylr_args: str = "-v"
-    # Only the CSV suppression is imposed; --quick is deliberately absent
-    # because it skips files the analyst explicitly pointed the scan at.
-    thor_args: str = "--nocsv"
+    # Everything is scanned, large and ordinary files included: the analyst
+    # chose the folder, THOR must not skip part of it.
+    thor_args: str = THOR_DEFAULT
     # 0 = no limit: the analyst decides the scope of the scan and therefore
     # its duration. Sweeping C:\ legitimately takes hours.
     thor_timeout_min: int = 0
     # Empty = the artefacts collected under evidence\
     yara_path: str = ""
+    # An $MFT extracted by another tool. Empty = the one in the evidence.
+    mft_path: str = ""
     logs_path: str = ""
     # 0 = no cap. Small free tiers (Groq: 12 000 tokens/min) need roughly
     # 30 000 characters or less.
@@ -230,7 +248,24 @@ class Settings:
             if not isinstance(data, dict):
                 data = {}
         known = {f for f in cls.__dataclass_fields__}
-        clean = {k: v for k, v in data.items() if k in known}
+        clean, ignored = {}, []
+        for key, value in data.items():
+            if key not in known:
+                continue
+            # One wrong value in a hand-edited file (null, a number for a path)
+            # used to stop Kage at start-up with a traceback.
+            if _fits(cls.__dataclass_fields__[key].type, value):
+                clean[key] = value
+            else:
+                ignored.append(key)
+        if clean.get("logs_source", "collector") not in LOG_SOURCES:
+            clean.pop("logs_source")
+            ignored.append("logs_source")
+        if clean.get("thor_args") == "--nocsv":     # the default up to 2.1
+            clean.pop("thor_args")
+        if ignored:
+            print(f"{CONFIG_PATH.name}: unusable value for {', '.join(ignored)}, "
+                  "default used instead.", file=sys.stderr)
 
         # An empty or missing workspace always means "wherever this was
         # launched from" — never a literal empty path. This also covers
@@ -333,8 +368,10 @@ class Settings:
             "remote_support": _remote_support(),
             "cylr_args": self.cylr_args,
             "thor_args": self.thor_args,
+            "thor_default": THOR_DEFAULT,
             "thor_timeout_min": self.thor_timeout_min,
             "yara_path": self.yara_path,
+            "mft_path": self.mft_path,
             "logs_path": self.logs_path,
             "ai_max_chars": self.ai_max_chars,
             "enrich_limit": self.enrich_limit,

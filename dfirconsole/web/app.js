@@ -26,6 +26,9 @@ const STATUS_LABEL = {
   failed: "failed", skipped: "skipped",
 };
 
+const SECRETS = { virustotal_key: "#setVT", abuseipdb_key: "#setAbuse", anthropic_key: "#setAI",
+                  remote_password: "#setRemotePassword" };
+
 const state = {
   steps: [],
   report: null,
@@ -45,15 +48,82 @@ const state = {
   route: "/",
   pendingProvider: "anthropic",
   reader: { list: [], index: 0, kind: "alert" },
+  mft: null,
+  imported: null,
+  settings: null,
+  risks: new Set(["high", "medium", "low"]),
+  fileSearch: "",
+  artefact: "",
 };
+
+/* ---------------- talking to the server ----------------
+   A closed server made every button do nothing at all: each call now ends
+   with an answer the analyst can read. */
+async function api(url, options) {
+  let response;
+  try {
+    response = await fetch(url, options);
+  } catch (_) {
+    return { ok: false, detail: "Kage does not answer. Is its window still open?" };
+  }
+  const data = await response.json().catch(() => ({}));
+  if (response.ok) return { ok: true, data };
+  const detail = Array.isArray(data.detail)
+    ? data.detail.map((d) => `${(d.loc || []).slice(-1)[0]}: ${d.msg}`).join(" · ")
+    : data.detail || `HTTP ${response.status}`;
+  return { ok: false, detail };
+}
+
+const post = (url, body) => api(url, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}),
+});
+
+function toast(message, bad = false) {
+  const note = document.createElement("div");
+  note.className = "toast" + (bad ? " toast--bad" : "");
+  note.textContent = message;
+  $("#toasts").append(note);
+  setTimeout(() => note.remove(), bad ? 9000 : 4500);
+}
+
+/* A question with named answers. Resolves to the chosen value, or null when
+   closed with Esc. */
+function ask(title, message, answers) {
+  const box = $("#ask");
+  $("#askTitle").textContent = title;
+  $("#askText").textContent = message;
+  $("#askButtons").innerHTML = "";
+  return new Promise((resolve) => {
+    const done = (value) => { box.onclose = null; box.close(); resolve(value); };
+    answers.forEach(({ label, value, main }) => {
+      const button = document.createElement("button");
+      button.className = "btn" + (main ? " btn--primary" : "");
+      button.dataset.answer = String(value);
+      button.textContent = label;
+      button.addEventListener("click", () => done(value));
+      $("#askButtons").append(button);
+    });
+    box.onclose = () => { box.onclose = null; resolve(null); };
+    box.showModal();
+  });
+}
 
 /* ---------------- view navigation ----------------
    The analysis lives on the server, so switching views triggers no reload and
    cannot lose anything. We simply reveal one section.                        */
-const ROUTES = ["/", "/alerts", "/indicators", "/system", "/yara", "/attack",
+const ROUTES = ["/", "/alerts", "/indicators", "/system", "/files", "/yara", "/attack",
                 "/summary", "/log"];
+const PAGE_NAMES = {
+  "/": "Overview", "/alerts": "Alerts", "/indicators": "Indicators", "/system": "System",
+  "/files": "Files", "/yara": "YARA", "/attack": "ATT&CK", "/summary": "Summary", "/log": "Log",
+};
 
 function navigate(route, push = true) {
+  if (route === "/settings") {          // an address of its own, over the overview
+    history.replaceState({ route: "/" }, "", "/");
+    openDrawer();
+    route = "/";
+  }
   if (!ROUTES.includes(route)) route = "/";
   state.route = route;
   if (push && location.pathname !== route) history.pushState({ route }, "", route);
@@ -62,8 +132,12 @@ function navigate(route, push = true) {
     view.hidden = view.dataset.view !== route;
   });
   document.querySelectorAll(".nav__item").forEach((item) => {
-    item.classList.toggle("is-active", item.dataset.route === route);
+    const here = item.dataset.route === route;
+    item.classList.toggle("is-active", here);
+    if (here) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
   });
+  updateTitle();
 
   // Some views redraw on display: their tables may have been filled while
   // they were hidden.
@@ -71,10 +145,18 @@ function navigate(route, push = true) {
   if (route === "/indicators") renderIocs();
   if (route === "/system") renderSystem();
   if (route === "/yara") renderYara();
+  if (route === "/files") renderFiles();
+  // The histogram follows the alert filters on the Alerts page only.
+  if (route !== "/alerts") drawSpark((state.report && state.report.activity) || []);
   if (route === "/attack") renderAttack();
   if (route === "/summary") renderAi();
   if (route === "/") renderOverview();
   if (route === "/log") syncSecondConsole();
+}
+
+function updateTitle() {
+  const name = (state.settings && state.settings.case_name) || "Kage";
+  document.title = `${PAGE_NAMES[state.route]} · ${name} — Kage`;
 }
 
 document.getElementById("nav").addEventListener("click", (event) => {
@@ -195,6 +277,14 @@ function handle(event) {
     case "ioc":
       patchIoc(event.ioc);
       break;
+    case "score":
+      if (state.report) {
+        state.report.risk_score = event.risk_score;
+        state.report.score_breakdown = event.score_breakdown;
+        state.report.verdict = event.verdict;
+        soon(renderVerdict);
+      }
+      break;
     case "system":
       state.system = event.system;
       renderSystem();
@@ -239,7 +329,9 @@ function applySnapshot(snap) {
     : Array.isArray(snap.thor.entries) && snap.thor.entries.length
       ? snap.thor.entries : (snap.thor.alerts || []);
   state.system = snap.system || null;
+  state.mft = snap.mft || null;
   state.ai = snap.ai;
+  applyImported(snap.imported || null);
   state.running = !!snap.running;
   state.startedAt = snap.started_at ? snap.started_at * 1000 : null;
   state.finishedAt = snap.finished_at && !snap.running ? snap.finished_at * 1000 : null;
@@ -254,12 +346,32 @@ function applySnapshot(snap) {
   renderReport();
   renderAi();
   renderYara();
+  renderFiles();
   renderSystem();
   renderOverview();
   updateCounters();
 }
 
+/* A case opened from a file: say so, and only leave ticked what makes sense
+   far from the machine. */
+function applyImported(imported) {
+  const before = state.imported;
+  state.imported = imported;
+  const banner = $("#importedBanner");
+  banner.hidden = !imported;
+  if (imported) {
+    banner.textContent = `Case opened from a file`
+      + (imported.host ? `, collected on ${imported.host}` : "")
+      + (imported.saved ? `, saved ${fmt(imported.saved)} UTC` : "")
+      + ". The evidence itself is not on this computer: only the enrichment and the summary can run again.";
+    if (!before) state.selected = new Set(["enrich", "ai"]);
+  } else if (before) {
+    state.selected = new Set(state.steps.filter((x) => x.default_on !== false).map((x) => x.id));
+  }
+}
+
 function updateCounters() {
+  $("#nFiles").textContent = state.mft ? state.mft.total_findings : 0;
   const system = state.system || {};
   const alerts = (system.findings || []).length;
   $("#nSystem").textContent = alerts;
@@ -288,12 +400,14 @@ function showSourceFields() {
 
 function applySettings(settings, force = false) {
   if (!settings) return;
+  state.settings = settings;
+  updateTitle();
   $("#caseName").textContent = settings.case_name || "NO REFERENCE";
   $("#wsLabel").textContent = settings.workspace || "—";
   $(".bar__sub").title = settings.workspace || "";
   const imageName = (settings.image_path || "").split(/[\\/]/).pop();
-  $("#modeLabel").textContent = settings.demo_mode
-    ? "demonstration mode"
+  $("#modeLabel").textContent = state.imported ? "opened from a file"
+    : settings.demo_mode ? "demonstration mode"
     : settings.logs_source === "image"
       ? `disk image · ${imageName || "none selected"}`
       : settings.logs_source === "remote"
@@ -327,17 +441,19 @@ function applySettings(settings, force = false) {
   const remoteOption = $('#setLogsSource option[value="remote"]');
   remoteOption.disabled = settings.remote_support === false;
   remoteOption.textContent = settings.remote_support === false
-    ? "Remote host — needs: pip install pypsrp"
-    : "Remote host — CyLR over WinRM";
+    ? "Remote host (needs pypsrp)"
+    : "Remote host (WinRM)";
   const imageOption = $('#setLogsSource option[value="image"]');
   imageOption.disabled = settings.image_support === false;
   imageOption.textContent = settings.image_support === false
-    ? "Disk image — needs: pip install dissect.target"
-    : "Disk image — E01, VMDK, VHDX, QCOW2, raw…";
+    ? "Disk image (needs dissect.target)"
+    : "Disk image";
   showSourceFields();
   $("#setCylrArgs").value = settings.cylr_args || "";
   $("#setThorArgs").value = settings.thor_args || "";
+  $("#setThorArgs").placeholder = settings.thor_default || "";
   $("#setYaraPath").value = settings.yara_path || "";
+  $("#setMftPath").value = settings.mft_path || "";
   $("#setThorTimeout").value = settings.thor_timeout_min ?? 0;
   $("#setLogsPath").value = settings.logs_path || "";
   $("#setDemo").checked = !!settings.demo_mode;
@@ -366,7 +482,26 @@ function applySettings(settings, force = false) {
       $(hint).textContent = present
         ? `${previews[key] || ""} · ${origins[field] || "config.json"}`
         : "";
+      // Emptying the field means "keep it", so removing needs its own button.
+      // A key from apikeys.env or the environment is removed there.
+      if (present && (origins[field] || "config.json") === "config.json") {
+        const drop = document.createElement("button");
+        drop.type = "button";
+        drop.className = "keyhint__drop";
+        drop.textContent = "remove";
+        drop.addEventListener("click", async (e) => {
+          e.preventDefault();
+          const result = await post("/api/settings", { [field]: "" });
+          if (!result.ok) return toast(result.detail, true);
+          drop.remove();
+          $(hint).textContent = "";
+          $(input).placeholder = "not configured";
+          toast("Key removed.");
+        });
+        $(hint).append(drop);
+      }
     });
+  drawerBaseline = readSettings();
 }
 
 function mergeStep(step) {
@@ -377,7 +512,7 @@ function mergeStep(step) {
   if (step.id === "yara" && step.status === "running") { state.yara = []; soon(renderYara); }
   renderChain();
   if (step.id === "collect" && !state.report) renderReport();
-  if (step.id === "analyse" && step.status === "done") fetchState();
+  if (["analyse", "mft", "yara", "enrich"].includes(step.id) && step.status === "done") fetchState();
 }
 
 async function fetchState() {
@@ -398,6 +533,10 @@ const lastStatus = {};
 
 function renderChain() {
   const list = $("#chainList");
+  // The list is redrawn at every progress message: put the keyboard back.
+  const held = document.activeElement && document.activeElement.closest
+    && document.activeElement.closest("#chainList .tag");
+  const focused = held && { step: held.dataset.step, cls: document.activeElement.className };
   list.innerHTML = "";
 
   state.steps.forEach((step) => {
@@ -406,8 +545,6 @@ function renderChain() {
     lastStatus[step.id] = step.status;
     li.className = `tag is-${step.status}${justSealed ? " just-sealed" : ""}`;
     li.dataset.step = step.id;
-    li.tabIndex = 0;
-    li.title = "Double-click: replay this step alone";
 
     const top = document.createElement("div");
     top.className = "tag__top";
@@ -417,6 +554,7 @@ function renderChain() {
     check.className = "tag__check";
     check.checked = state.selected.has(step.id);
     check.disabled = state.running;
+    check.setAttribute("aria-label", `Include: ${step.label}`);
     check.addEventListener("change", () => {
       check.checked ? state.selected.add(step.id) : state.selected.delete(step.id);
       renderControls();
@@ -432,7 +570,16 @@ function renderChain() {
       ? `${STATUS_LABEL[step.status]} ${step.duration}s`
       : STATUS_LABEL[step.status];
 
-    top.append(check, label, badge);
+    const replay = document.createElement("button");
+    replay.type = "button";
+    replay.className = "tag__replay";
+    replay.textContent = "↻";
+    replay.title = "Run this step alone";
+    replay.setAttribute("aria-label", `Run alone: ${step.label}`);
+    replay.disabled = state.running;
+    replay.addEventListener("click", () => run([step.id]));
+
+    top.append(check, label, badge, replay);
     li.append(top);
 
     const hint = document.createElement("p");
@@ -468,13 +615,15 @@ function renderChain() {
       li.append(seal);
     }
 
-    const replay = () => { if (!state.running) run([step.id]); };
-    li.addEventListener("dblclick", replay);
-    li.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { e.preventDefault(); replay(); }
-    });
+    // On the name only: a double click on the seal, a path or the tick box is
+    // someone selecting text or ticking fast, and it used to start the step.
+    label.addEventListener("dblclick", () => { if (!state.running) run([step.id]); });
 
     list.append(li);
+    if (focused && focused.step === step.id) {
+      const target = li.querySelector("." + focused.cls.split(" ")[0]);
+      if (target && !target.disabled) target.focus({ preventScroll: true });
+    }
   });
 }
 
@@ -485,6 +634,7 @@ function renderControls() {
     : `Run ${state.selected.size} step${state.selected.size > 1 ? "s" : ""}`;
   $("#btnStop").disabled = !state.running;
   $("#btnReset").disabled = state.running;
+  $("#btnOpenCase").disabled = state.running;
 
   const dot = $("#linkDot");
   if (state.running && dot.classList.contains("is-live")) {
@@ -497,10 +647,12 @@ function renderControls() {
   // Before any analysis these exports only lead to "No report available":
   // keep them visibly and genuinely off, keyboard included.
   const hasReport = !!state.report;
-  for (const id of ["#btnHtml", "#btnJson"]) {
-    $(id).classList.toggle("is-off", !hasReport);
-    $(id).setAttribute("aria-disabled", String(!hasReport));
-    if (hasReport) $(id).removeAttribute("tabindex");
+  const hasResults = hasReport || !!state.system || !!state.mft || state.yara.length > 0;
+  for (const [id, on] of [["#btnHtml", hasReport], ["#btnJson", hasReport],
+                          ["#btnSaveCase", hasResults && !state.running]]) {
+    $(id).classList.toggle("is-off", !on);
+    $(id).setAttribute("aria-disabled", String(!on));
+    if (on) $(id).removeAttribute("tabindex");
     else $(id).setAttribute("tabindex", "-1");
   }
 }
@@ -556,7 +708,7 @@ function flushLogs() {
 
   box.append(fragment);
   while (box.childElementCount > MAX_LINES) box.removeChild(box.firstChild);
-  if ($("#autoScroll").checked) box.scrollTop = box.scrollHeight;
+  if ($("#autoScroll").checked) toEnd(box);
   if (state.route === "/log") syncSecondConsole();
 }
 
@@ -565,9 +717,27 @@ function flushLogs() {
 function syncSecondConsole() {
   const source = $("#console");
   const target = $("#console2");
+  // Follow the end, unless the reader scrolled back to something.
+  const position = target.scrollTop;
+  const following = !target.childElementCount || atEnd(target);
   target.innerHTML = source.innerHTML;
-  target.scrollTop = target.scrollHeight;
+  target.scrollTop = following ? target.scrollHeight : position;
 }
+
+const atEnd = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+
+function toEnd(box) {
+  box.dataset.moved = "1";             // ours, not the reader's
+  box.scrollTop = box.scrollHeight;
+}
+
+// Scrolling back pauses "follow", returning to the end resumes it.
+$("#console").addEventListener("scroll", (e) => {
+  const box = e.target;
+  if (box.dataset.moved) { delete box.dataset.moved; return; }
+  if (box.clientHeight) $("#autoScroll").checked = atEnd(box);
+});
+$("#autoScroll").addEventListener("change", (e) => { if (e.target.checked) toEnd($("#console")); });
 
 $("#onlyImportant2").addEventListener("change", (e) => {
   $("#onlyImportant").checked = e.target.checked;
@@ -576,6 +746,7 @@ $("#onlyImportant2").addEventListener("change", (e) => {
 });
 
 $("#onlyImportant").addEventListener("change", (e) => {
+  $("#onlyImportant2").checked = e.target.checked;
   document.querySelectorAll(".line").forEach((line) => {
     line.hidden = e.target.checked && NOISE.has(line.dataset.level);
   });
@@ -642,6 +813,23 @@ function renderReport() {
     return;
   }
 
+  renderVerdict();
+  drawSpark(report.activity || []);
+  renderAlerts();
+  renderIocs();
+  renderAttack();
+}
+
+function el(tag, text) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+}
+
+function renderVerdict() {
+  const report = state.report;
+  const verdict = $("#verdict");
+  if (!report) return;
   const score = report.risk_score || 0;
   showScore(score);
   const arc = $("#gaugeArc");
@@ -668,7 +856,7 @@ function renderReport() {
       const chip = document.createElement("span");
       chip.className = "scomp" + (c.value ? "" : " is-zero");
       chip.title = c.detail;
-      chip.innerHTML = `${c.name} <b>${c.value}</b><i>/${c.max}</i>`;
+      chip.append(`${c.name} `, el("b", c.value), el("i", `/${c.max}`));
       box.append(chip);
     });
   }
@@ -678,7 +866,7 @@ function renderReport() {
     const count = (report.levels || {})[level] || 0;
     const tally = document.createElement("div");
     tally.className = `tally ${level}`;
-    tally.innerHTML = `<b>${count}</b><span>${LEVEL_LABEL[level]}</span>`;
+    tally.append(el("b", count), el("span", LEVEL_LABEL[level]));
     $("#tallies").append(tally);
   });
 
@@ -687,10 +875,6 @@ function renderReport() {
     ? `${fmt(report.first_seen)} → ${fmt(report.last_seen)} UTC`
     : "no timestamp available";
 
-  drawSpark(report.activity || []);
-  renderAlerts();
-  renderIocs();
-  renderAttack();
 }
 
 /* Every timestamp in UTC, with the year, as the report prints them. The
@@ -827,7 +1011,8 @@ function renderAlerts() {
   const rows = findings.filter((f) =>
     state.filters.has(f.level) &&
     state.cats.has(f.category || "other") &&
-    (!needle || `${f.rule} ${f.details}`.toLowerCase().includes(needle))
+    (!needle || `${f.rule} ${f.details} ${f.computer} ${f.event_id} ${f.channel} ${(f.tactics || []).join(" ")}`
+      .toLowerCase().includes(needle))
   );
 
   $("#nAlerts").textContent = findings.length;
@@ -839,6 +1024,7 @@ function renderAlerts() {
     ? "No alert matches the filter."
     : "No alert: the timeline has not been analysed yet.";
 
+  $("#alertTable").classList.toggle("one-host", new Set(findings.map((f) => f.computer)).size < 2);
   const body = $("#alertTable").tBodies[0];
   body.innerHTML = "";
   // The histogram is the whole window; the highlight is the current selection.
@@ -858,6 +1044,7 @@ function renderAlerts() {
       levelCell(f.level),
       catCell(f.category),
       ruleCell(f),
+      cell(f.computer || "—", "c-detail"),
       cell(f.event_id || "—", "c-mono"),
       cell(f.details || "—", "c-detail"),
     );
@@ -1350,7 +1537,16 @@ const READER_LABELS = {
   command: "Command", location: "Location", user: "User",
   type: "Type", value: "Value", count: "Seen", threat: "Verdict",
   reputation: "Reputation", rules: "Rules",
+  why: "Why", deleted: "Deleted", size: "Size", near: "Close alert", origin: "Downloaded from",
+  streams: "Streams", other_paths: "Other paths", record: "$MFT record", when: "Deleted on",
+  name_created: "Created, recorded by Windows", modified: "Modified", changed: "Record changed",
+  Path: "Path", State: "State", Type: "Type", Size: "Size", NameCreated: "Created, recorded by Windows",
+  Created: "Created, as shown", Modified: "Modified", RecordChanged: "Record changed",
+  Accessed: "Accessed", DownloadedFrom: "Downloaded from", Streams: "Streams", OtherPaths: "Other paths",
+  Record: "$MFT record", Sequence: "Sequence", Links: "Links",
 };
+const READER_DATES = new Set(["last_logon", "created", "name_created", "modified", "changed", "when",
+  "NameCreated", "Created", "Modified", "RecordChanged", "Accessed"]);
 
 const READER_VIEWS = {
   alert: { kind: "Timeline alert", title: ["rule", "message"],
@@ -1369,6 +1565,14 @@ const READER_VIEWS = {
           order: ["risk", "path", "kind", "created", "age_days", "flags"] },
   ioc: { kind: "Indicator", title: ["value"],
          order: ["type", "value", "count", "threat", "reputation", "rules"] },
+  file: { kind: "File", title: ["name", "path"],
+          order: ["risk", "why", "path", "deleted", "size", "near", "name_created", "created", "modified",
+                  "changed", "origin", "streams", "other_paths", "record"] },
+  artefact: { kind: "Trace on the disk", title: ["value"],
+              order: ["value", "path", "deleted", "when", "size", "created", "modified", "user", "record"] },
+  entry: { kind: "File table entry", title: ["Path"],
+           order: ["Path", "State", "Type", "Size", "NameCreated", "Created", "Modified", "RecordChanged",
+                   "Accessed", "DownloadedFrom", "Streams", "OtherPaths", "Record", "Sequence", "Links"] },
   autorun: { kind: "Autorun", title: ["name"],
              order: ["risk", "kind", "name", "command", "location", "user", "flags"] },
 };
@@ -1379,12 +1583,17 @@ function openReader(list, index, kind) {
   state.reader = { list, index, kind, origin };
   $("#reader").hidden = false;
   document.body.style.overflow = "hidden";
+  // Tab stays inside the pane while it is open.
+  behindReader().forEach((node) => { node.inert = true; });
   drawReader();
   $("#readerClose").focus();
 }
 
+const behindReader = () => [...document.body.children].filter((n) => n.id !== "reader" && n.tagName !== "SCRIPT");
+
 function closeReader() {
   $("#reader").hidden = true;
+  behindReader().forEach((node) => { node.inert = false; });
   document.body.style.overflow = "";
   const origin = state.reader && state.reader.origin;
   if (origin && origin.isConnected) origin.focus();
@@ -1415,16 +1624,20 @@ function drawReader() {
     if (key === "level") value = LEVEL_LABEL[value] || value;
     if (key === "category") value = CAT_LABEL[value] || value;
     if (key === "timestamp") value = `${fmt(value)}   (${item[key]})`;
-    if (key === "last_logon" || key === "created") value = fmt(value);
-    main.append(field(READER_LABELS[key] || key, String(value)));
+    if (READER_DATES.has(key)) {
+      value = kind === "file" || kind === "entry" || kind === "artefact" ? `${fmt(value, true)}   (${value})` : fmt(value);
+    }
+    if (key === "size" || key === "Size") value = `${size(value)} (${Number(value).toLocaleString("en-GB")} bytes)`;
+    const label = kind === "file" && key === "created" ? "Created, as shown" : READER_LABELS[key] || key;
+    main.append(field(label, String(value)));
   }
   body.append(main);
 
   // The raw detail earns its place: that is where paths, command lines and
   // hashes hide.
-  const detail = item.details || item.raw;
+  const detail = item.details || item.raw || item.content;
   if (detail) {
-    body.append(sectionTitle(item.details ? "Event detail" : "Raw line"));
+    body.append(sectionTitle(item.details ? "Event detail" : item.raw ? "Raw line" : "Text of the file"));
     const dl = document.createElement("dl");
     dl.append(field("Content", detail, true));
     body.append(dl);
@@ -1487,7 +1700,13 @@ $("#readerCopy").addEventListener("click", async () => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if ($("#reader").hidden) return;
+  if ($("#reader").hidden) {
+    if (e.key === "Escape" && !$("#drawer").hidden && !$("#ask").open) {
+      e.preventDefault();               // or this same key closes the question it opens
+      closeDrawer();
+    }
+    return;
+  }
   if (e.key === "Escape") closeReader();
   if (e.key === "ArrowLeft") moveReader(-1);
   if (e.key === "ArrowRight") moveReader(1);
@@ -1527,12 +1746,16 @@ function renderOverview() {
     fill.style.width = `${(cat.count / peak) * 100}%`;
     bar.append(fill);
     row.append(top, bar);
-    row.addEventListener("click", () => {
+    const show = () => {
       state.cats = new Set([cat.id]);
       $("#catChips").innerHTML = "";
       navigate("/alerts");
-    });
+    };
     row.classList.add("clickable");
+    row.tabIndex = 0;
+    row.setAttribute("role", "link");
+    row.addEventListener("click", show);
+    row.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); show(); } });
     box.append(row);
   });
 
@@ -1547,6 +1770,156 @@ function renderOverview() {
   }
 }
 
+/* ---------------- files ($MFT) ---------------- */
+const RISK_LABEL = { high: "high", medium: "medium", low: "low" };
+
+function chip(label, count, on, click, data) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "chip" + (on ? " is-on" : "");
+  button.setAttribute("aria-pressed", String(on));
+  Object.assign(button.dataset, data);
+  button.textContent = label;
+  if (count != null) button.append(el("i", Number(count).toLocaleString("en-GB")));
+  button.addEventListener("click", click);
+  return button;
+}
+
+function rowOf(cells, open) {
+  const tr = document.createElement("tr");
+  tr.append(...cells);
+  tr.className = "clickable";
+  tr.tabIndex = 0;
+  tr.addEventListener("click", open);
+  tr.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); open(); } });
+  return tr;
+}
+
+function pathCell(path, deleted) {
+  const td = cell(path || "—", "c-mono");
+  if (deleted) {
+    const mark = el("span", "deleted");
+    mark.className = "gone";
+    td.append(mark);
+  }
+  return td;
+}
+
+const size = (bytes) => {
+  if (bytes == null || bytes === "") return "—";
+  let value = Number(bytes);
+  for (const unit of ["B", "KB", "MB", "GB"]) {
+    if (value < 1024 || unit === "GB") return `${value < 10 && unit !== "B" ? value.toFixed(1) : Math.round(value)} ${unit}`;
+    value /= 1024;
+  }
+};
+
+function renderFiles() {
+  const mft = state.mft;
+  $("#filesEmpty").hidden = !!mft;
+  $("#filesBody").hidden = !mft;
+  $("#nFiles").textContent = mft ? mft.total_findings : 0;
+  if (!mft) {
+    $("#mftResults").hidden = true;
+    $("#mftCount").textContent = "";
+    return;
+  }
+
+  const n = (value) => Number(value).toLocaleString("en-GB");
+  $("#filesIntro").textContent = `${n(mft.records)} entries read from the $MFT, ${n(mft.deleted)} of them deleted.`
+    + (mft.formatted ? ` The disk was formatted on ${fmt(mft.formatted)} UTC.` : "")
+    + " “Created” is the date Windows recorded for itself, much harder to fake than the one Explorer shows.";
+
+  const counts = {};
+  mft.findings.forEach((f) => { counts[f.risk] = (counts[f.risk] || 0) + 1; });
+  $("#riskChips").innerHTML = "";
+  Object.keys(RISK_LABEL).forEach((risk) => $("#riskChips").append(
+    chip(RISK_LABEL[risk], counts[risk] || 0, state.risks.has(risk), () => {
+      state.risks.has(risk) ? state.risks.delete(risk) : state.risks.add(risk);
+      renderFiles();
+      $(`#riskChips [data-level=${risk}]`).focus();
+    }, { level: risk })));
+
+  const needle = state.fileSearch.toLowerCase();
+  const rows = mft.findings.filter((f) => state.risks.has(f.risk)
+    && (!needle || `${f.path} ${(f.why || []).join(" ")} ${f.near} ${f.origin}`.toLowerCase().includes(needle)));
+  $("#fileCount").textContent = (rows.length === mft.findings.length
+    ? `${n(mft.total_findings)} file(s)` : `${n(rows.length)} of ${n(mft.total_findings)}`)
+    + (rows.length > 600 ? " — showing the first 600" : "");
+  $("#fileEmpty").hidden = rows.length > 0;
+  $("#fileEmpty").textContent = mft.findings.length
+    ? "No file matches the filter."
+    : "No file stands out by its name, place, dates or streams. The search below covers every file.";
+  const body = $("#fileTable").tBodies[0];
+  body.innerHTML = "";
+  rows.slice(0, 600).forEach((f, index) => body.append(rowOf([
+    levelCell(f.risk), cell(f.name_created ? fmt(f.name_created, true) : "—", "c-ts"),
+    pathCell(f.path, f.deleted), cell((f.why || []).join(" · "), "c-detail"), cell(f.near || "—", "c-detail"),
+  ], () => openReader(rows, index, "file"))));
+
+  renderArtefacts();
+}
+
+function renderArtefacts() {
+  const groups = state.mft.artefacts || [];
+  if (!groups.some((g) => g.id === state.artefact)) {
+    state.artefact = (groups.find((g) => g.total) || groups[0] || {}).id;
+  }
+  const box = $("#artefactChips");
+  box.innerHTML = "";
+  groups.forEach((g) => box.append(chip(g.title, g.total, g.id === state.artefact, () => {
+    state.artefact = g.id;
+    renderArtefacts();
+    $(`#artefactChips [data-artefact=${g.id}]`).focus();
+  }, { artefact: g.id })));
+  const group = groups.find((g) => g.id === state.artefact);
+  if (!group) return;
+  $("#artefactAbout").textContent = group.about;
+  $("#artefactColumn").textContent = group.column;
+  $("#artefactCount").textContent = group.rows.length < group.total
+    ? `the ${group.rows.length} most recent of ${group.total.toLocaleString("en-GB")}` : `${group.total}`;
+  $("#artefactEmpty").hidden = group.rows.length > 0;
+  const body = $("#artefactTable").tBodies[0];
+  body.innerHTML = "";
+  group.rows.forEach((r, index) => body.append(rowOf([
+    cell(fmt(r.when || (group.id === "executed" ? r.modified : r.created), true), "c-ts"),
+    cell(r.value, "c-rule"), pathCell(r.path, r.deleted), cell(r.user || "—", "c-detail"),
+  ], () => openReader(group.rows, index, "artefact"))));
+}
+
+$("#fileSearch").addEventListener("input", (e) => {
+  state.fileSearch = e.target.value.trim();
+  renderFiles();
+});
+
+let searchRun = 0;
+$("#mftForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const mine = ++searchRun;
+  $("#mftCount").textContent = "Searching…";
+  const query = new URLSearchParams({
+    q: $("#mftWords").value.trim(), state: $("#mftState").value,
+    since: $("#mftSince").value, until: $("#mftUntil").value,
+  });
+  const result = await api(`/api/mft/search?${query}`);
+  if (mine !== searchRun) return;       // a later search was started meanwhile
+  if (!result.ok) {
+    $("#mftCount").textContent = "";
+    return toast(result.detail, true);
+  }
+  const { rows, total } = result.data;
+  $("#mftCount").textContent = !total ? "No file matches."
+    : rows.length < total ? `the ${rows.length} most recent of ${total.toLocaleString("en-GB")}` : `${total} file(s)`;
+  $("#mftResults").hidden = !rows.length;
+  const body = $("#mftTable").tBodies[0];
+  body.innerHTML = "";
+  rows.forEach((r, index) => body.append(rowOf([
+    cell(r.State, r.State === "deleted" ? "c-flag" : "c-detail"),
+    cell(fmt(r.NameCreated, true), "c-ts"), cell(fmt(r.Modified, true), "c-ts"),
+    cell(r.Type === "folder" ? "folder" : size(r.Size), "c-mono"), pathCell(r.Path),
+  ], () => openReader(rows, index, "entry"))));
+});
+
 /* ---------------- ATT&CK ---------------- */
 function renderAttack() {
   const tactics = (state.report && state.report.tactics) || [];
@@ -1559,17 +1932,17 @@ function renderAttack() {
   tactics.forEach(([name, count]) => {
     const row = document.createElement("div");
     row.className = "tacrow";
-    row.innerHTML =
-      `<div class="tacrow__top"><b>${escapeHtml(name)}</b><span>${count} event${count > 1 ? "s" : ""}</span></div>` +
-      `<div class="tacrow__bar"><i style="width:${(count / peak) * 100}%"></i></div>`;
+    const top = document.createElement("div");
+    top.className = "tacrow__top";
+    top.append(el("b", name), el("span", `${count} event${count > 1 ? "s" : ""}`));
+    const bar = document.createElement("div");
+    bar.className = "tacrow__bar";
+    const fill = document.createElement("i");
+    fill.style.width = `${(count / peak) * 100}%`;
+    bar.append(fill);
+    row.append(top, bar);
     box.append(row);
   });
-}
-
-function escapeHtml(value) {
-  const div = document.createElement("div");
-  div.textContent = value;
-  return div.innerHTML;
 }
 
 /* ---------------- summary ---------------- */
@@ -1663,39 +2036,133 @@ function list(values, tag) {
 }
 
 /* ---------------- actions ---------------- */
+let starting = false;
+
 async function run(steps) {
-  const body = JSON.stringify({ steps: steps || state.steps.filter((s) => state.selected.has(s.id)).map((s) => s.id) });
-  const response = await fetch("/api/run", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body,
-  });
-  if (!response.ok) {
-    const error = await response.json().catch(() => ({ detail: "unknown error" }));
-    appendLog({ ts: Date.now() / 1000, level: "error", message: `Run refused: ${error.detail}` });
+  if (starting) return;                 // a double click is one click
+  starting = true;
+  try {
+    // What is on screen is what runs: settings typed but not saved used to be
+    // ignored, and the chain read the previous evidence without a word.
+    if (!$("#drawer").hidden && drawerChanged() && !(await saveSettings())) return;
+    const chosen = steps || state.steps.filter((s) => state.selected.has(s.id)).map((s) => s.id);
+    if (state.imported && chosen.includes("collect")) {
+      const go = await ask("Start a new case here?",
+        `The case on screen was opened from a file${state.imported.host ? ` (${state.imported.host})` : ""}. `
+        + "Collecting reads other evidence, so its results are cleared. The file itself is not touched.",
+        [{ label: "Cancel", value: false }, { label: "Clear and collect", value: true, main: true }]);
+      if (!go) return;
+    }
+    const result = await post("/api/run", { steps: chosen });
+    if (!result.ok) {
+      toast(`Not started: ${result.detail}`, true);
+      appendLog({ ts: Date.now() / 1000, level: "error", message: `Run refused: ${result.detail}` });
+    }
+  } finally {
+    starting = false;
   }
 }
 
 $("#btnRun").addEventListener("click", () => run());
-$("#btnStop").addEventListener("click", () => fetch("/api/cancel", { method: "POST" }));
-$("#btnReset").addEventListener("click", async () => {
-  await fetch("/api/reset", { method: "POST" });
-  $("#console").innerHTML = "";
-  state.report = state.ai = state.system = null;
-  state.yara = [];
-  $("#catChips").innerHTML = "";
-  $("#yaraChips").innerHTML = "";
-  renderReport();
-  renderAi();
-  renderYara();
-  renderSystem();
-  renderOverview();
-  updateCounters();
+$("#btnStop").addEventListener("click", async () => {
+  const result = await post("/api/cancel");
+  if (!result.ok) toast(result.detail, true);
 });
 
+const hasResults = () => !!(state.report || state.system || state.mft || state.ai || state.yara.length);
 
-$("#btnSettings").addEventListener("click", () => {
-  const drawer = $("#drawer");
-  drawer.hidden = !drawer.hidden;
-  $("#btnSettings").setAttribute("aria-expanded", String(!drawer.hidden));
+async function reset() {
+  const result = await post("/api/reset");
+  if (!result.ok) { toast(result.detail, true); return false; }
+  $("#console").innerHTML = "";
+  $("#catChips").innerHTML = "";
+  $("#yaraChips").innerHTML = "";
+  applySnapshot(result.data);
+  if (state.route === "/log") syncSecondConsole();
+  return true;
+}
+
+$("#btnReset").addEventListener("click", async () => {
+  if (hasResults() && !(await ask("Clear the results on screen?",
+    "Alerts, indicators, files and summary are removed from the console. Files already written in the "
+    + "workspace stay there. Use Save case first to keep them in one file.",
+    [{ label: "Cancel", value: false }, { label: "Clear", value: true, main: true }]))) return;
+  reset();
+});
+
+/* ---------------- save and open a case ---------------- */
+$("#btnSaveCase").addEventListener("click", async (e) => {
+  e.preventDefault();
+  if (e.currentTarget.classList.contains("is-off")) return;
+  toast("Preparing the case file…");
+  let response;
+  try { response = await fetch("/api/case/export"); } catch (_) { response = null; }
+  if (!response || !response.ok) {
+    const error = response ? await response.json().catch(() => ({})) : {};
+    return toast(error.detail || "Kage does not answer. Is its window still open?", true);
+  }
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(await response.blob());
+  const named = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get("Content-Disposition") || "");
+  link.download = named ? decodeURIComponent(named[1]) : "case.kage";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  toast(`${link.download} saved. On the other computer: Open case.`);
+});
+
+$("#btnOpenCase").addEventListener("click", () => $("#caseFile").click());
+$("#caseFile").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";                  // the same file can be chosen again
+  if (!file) return;
+  if (hasResults() && !(await ask("Replace the case on screen?",
+    `${file.name} takes the place of the results shown now. Use Save case first to keep them.`,
+    [{ label: "Cancel", value: false }, { label: "Open it", value: true, main: true }]))) return;
+  toast(`Opening ${file.name}…`);
+  const result = await api("/api/case/import", {
+    method: "POST", headers: { "Content-Type": "application/x-kage-case" }, body: file,
+  });
+  if (!result.ok) return toast(`Not opened: ${result.detail}`, true);
+  $("#catChips").innerHTML = "";
+  $("#yaraChips").innerHTML = "";
+  await fetchState();
+  toast(`Case opened${result.data.host ? `, collected on ${result.data.host}` : ""}.`);
+});
+
+/* ---------------- settings drawer ---------------- */
+let drawerBaseline = null;
+const drawerChanged = () => JSON.stringify(readSettings()) !== JSON.stringify(drawerBaseline);
+
+function showDrawer(open) {
+  $("#drawer").hidden = !open;
+  $("#btnSettings").setAttribute("aria-expanded", String(open));
+  $("#settingsError").hidden = true;
+}
+
+function openDrawer() {
+  if (state.settings) applySettings(state.settings, true);
+  demoBefore = null;
+  showDrawer(true);
+  $("#setCase").focus({ preventScroll: true });
+}
+
+async function closeDrawer() {
+  if (drawerChanged()) {
+    const choice = await ask("Save the changes?", "Settings were changed but not saved.", [
+      { label: "Keep editing", value: "stay" }, { label: "Discard", value: "drop" },
+      { label: "Save", value: "save", main: true }]);
+    if (choice === "save") return void saveSettings();
+    if (choice !== "drop") return;
+  }
+  showDrawer(false);
+  if (state.settings) applySettings(state.settings, true);
+  $("#btnSettings").focus({ preventScroll: true });
+}
+
+$("#btnSettings").addEventListener("click", () => ($("#drawer").hidden ? openDrawer() : closeDrawer()));
+$("#btnCancelSettings").addEventListener("click", () => {
+  showDrawer(false);
+  if (state.settings) applySettings(state.settings, true);
 });
 
 // Choosing real evidence with the demo box still ticked (the default on Linux)
@@ -1727,16 +2194,15 @@ $("#btnRemoteTest").addEventListener("click", async () => {
   };
   const password = $("#setRemotePassword").value;
   if (password) payload.remote_password = password;
-  const saved = await fetch("/api/settings", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-  });
+  const saved = await post("/api/settings", payload);
   if (saved.ok) {
-    const settings = await saved.json();
     $("#setRemotePassword").value = "";
-    $("#setRemotePassword").placeholder = settings.remote_password_set ? "set for this session" : "not set";
+    $("#setRemotePassword").placeholder = saved.data.remote_password_set ? "set for this session" : "not set";
+    delete payload.remote_password;
+    drawerBaseline = { ...drawerBaseline, ...payload };
   }
-  const response = await fetch("/api/remote/test", { method: "POST" });
-  const data = await response.json().catch(() => ({}));
+  const response = saved.ok ? await post("/api/remote/test") : saved;
+  const data = response.data || {};
   if (response.ok && data.admin) {
     out.className = "is-ok";
     out.textContent = `✔ ${data.hostname} · ${data.os || "Windows"} · administrator · ${data.transport}`;
@@ -1745,11 +2211,11 @@ $("#btnRemoteTest").addEventListener("click", async () => {
     out.textContent = `${data.hostname} answered, but without administrator rights`;
   } else {
     out.className = "is-bad";
-    out.textContent = data.detail || `HTTP ${response.status}`;
+    out.textContent = response.detail;
   }
 });
 
-$("#btnSaveSettings").addEventListener("click", async () => {
+function readSettings() {
   const payload = {
     workspace: $("#setWorkspace").value.trim(),
     case_name: $("#setCase").value.trim() || "CASE-001",
@@ -1762,10 +2228,11 @@ $("#btnSaveSettings").addEventListener("click", async () => {
     enrich_limit: Math.max(0, Number($("#setLimit").value) || 0),
     logs_source: $("#setLogsSource").value,
     cylr_args: $("#setCylrArgs").value.trim() || "-v",
-    thor_args: $("#setThorArgs").value.trim() || "--nocsv",
+    thor_args: $("#setThorArgs").value.trim() || $("#setThorArgs").placeholder,
     yara_path: $("#setYaraPath").value.trim(),
+    mft_path: $("#setMftPath").value.trim().replace(/^"(.*)"$/, "$1"),
     thor_timeout_min: Number($("#setThorTimeout").value) || 0,
-    logs_path: $("#setLogsPath").value.trim(),
+    logs_path: $("#setLogsPath").value.trim().replace(/^"(.*)"$/, "$1"),
     image_path: $("#setImagePath").value.trim().replace(/^"(.*)"$/, "$1"),
     image_files_mb: Math.max(0, Number($("#setImageBudget").value) || 0),
     remote_host: $("#setRemoteHost").value.trim(),
@@ -1774,31 +2241,42 @@ $("#btnSaveSettings").addEventListener("click", async () => {
     demo_mode: $("#setDemo").checked,
   };
   // A field left empty keeps the key already stored server-side.
-  const secrets = { virustotal_key: "#setVT", abuseipdb_key: "#setAbuse", anthropic_key: "#setAI",
-                    remote_password: "#setRemotePassword" };
-  for (const [key, sel] of Object.entries(secrets)) {
+  for (const [key, sel] of Object.entries(SECRETS)) {
     const value = $(sel).value.trim();
     if (value) payload[key] = value;
   }
+  return payload;
+}
 
-  const response = await fetch("/api/settings", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-  });
-  if (response.ok) {
-    applySettings(await response.json(), true);
-    Object.values(secrets).forEach((sel) => { $(sel).value = ""; });
-    $("#settingsError").hidden = true;
-    $("#drawer").hidden = true;
-    $("#btnSettings").setAttribute("aria-expanded", "false");
-  } else {
-    // A refused value used to leave the drawer open with no explanation.
-    const error = await response.json().catch(() => ({}));
-    const detail = Array.isArray(error.detail)
-      ? error.detail.map((d) => `${(d.loc || []).slice(-1)[0]}: ${d.msg}`).join(" · ")
-      : error.detail || `HTTP ${response.status}`;
-    $("#settingsError").textContent = `Not saved — ${detail}`;
-    $("#settingsError").hidden = false;
+async function saveSettings() {
+  const payload = readSettings();
+  let clear = false;
+  // The results on screen would silently take the new name.
+  if (hasResults() && !state.running && state.settings && payload.case_name !== state.settings.case_name) {
+    const answer = await ask(`Rename the case to ${payload.case_name}?`,
+      `The results on screen belong to ${state.settings.case_name}.`, [
+        { label: "Cancel", value: "stay" },
+        { label: "New case, clear the results", value: "new" },
+        { label: "Same case, new name", value: "rename", main: true }]);
+    if (!answer || answer === "stay") return false;
+    clear = answer === "new";
   }
+  const result = await post("/api/settings", payload);
+  if (!result.ok) {
+    // A refused value used to leave the drawer open with no explanation.
+    $("#settingsError").textContent = `Not saved — ${result.detail}`;
+    $("#settingsError").hidden = false;
+    return false;
+  }
+  Object.values(SECRETS).forEach((sel) => { $(sel).value = ""; });
+  applySettings(result.data, true);
+  showDrawer(false);
+  return clear ? reset() : true;
+}
+
+$("#btnSaveSettings").addEventListener("click", saveSettings);
+$("#drawer").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.matches("input:not([type=checkbox])")) { e.preventDefault(); saveSettings(); }
 });
 
 /* ---------------- elapsed timer ---------------- */
@@ -1811,6 +2289,7 @@ setInterval(() => {
   $("#clockLabel").textContent = `${mm}:${ss}`;
 }, 1000);
 
-navigate(location.pathname, false);
-loadProviders().then(fetchState);
+const landing = location.pathname;
+navigate(landing === "/settings" ? "/" : landing, false);
+loadProviders().then(fetchState).then(() => { if (landing === "/settings") navigate(landing); });
 connect();

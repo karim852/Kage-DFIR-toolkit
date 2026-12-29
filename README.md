@@ -4,8 +4,8 @@
 
 <p align="center">
 <img src="https://img.shields.io/badge/Python-3.10+-3b82f6?style=flat-square&logo=python&logoColor=white">
-<img src="https://img.shields.io/badge/Steps-11-22c55e?style=flat-square">
-<img src="https://img.shields.io/badge/Tests-158_+_4_browser_runs-22c55e?style=flat-square">
+<img src="https://img.shields.io/badge/Steps-12-22c55e?style=flat-square">
+<img src="https://img.shields.io/badge/Tests-294_+_6_browser_runs-22c55e?style=flat-square">
 <img src="https://img.shields.io/badge/API_Key-Optional-22c55e?style=flat-square">
 <img src="https://img.shields.io/badge/Platform-Windows-0ea5e9?style=flat-square">
 <img src="https://img.shields.io/badge/Remote-WinRM-8b5cf6?style=flat-square">
@@ -21,6 +21,8 @@ Point Kage at a suspect Windows host and it runs the whole triage in one chain:
 **CyLR** collects the artefacts, **Hayabusa** correlates the event logs against
 Sigma, **THOR Lite** scans for YARA matches, **VirusTotal** and **AbuseIPDB**
 qualify the indicators, and the AI provider of your choice drafts the write-up.
+The **`$MFT`** tells what logs cannot: deleted files, faked dates, programs run,
+downloads, web shells.
 Every stage streams live, seals what it produced, and can be replayed alone.
 
 Not sitting at the suspect machine? Run the chain **remotely** on any Windows
@@ -32,6 +34,7 @@ disk, from Windows or Linux.
 kage.exe                        # one file, no Python → http://127.0.0.1:8787
 kage.exe --remote PC07              # remote triage over WinRM
 kage.exe --image D:\case\PC07.E01  # dead-disk triage
+kage.exe --open PC07.kage          # a case collected on another computer
 ```
 
 Or from source:
@@ -44,7 +47,7 @@ python -m dfirconsole
 <p align="center">
   <img src="docs/overview.jpg" alt="Kage overview" width="100%">
   <img src="kage-dashboard.gif" alt="Kage overview" width="100%">
-  <br><sub>The overview: eleven sealed steps on the left, the execution log
+  <br><sub>The overview: the sealed steps on the left, the execution log
   streaming, and the score broken into its four components.</sub>
 </p>
 
@@ -62,7 +65,9 @@ python -m dfirconsole
 - [Alerts](#-alerts)
 - [System context](#-system-context)
 - [Logging & audit](#-logging--audit)
+- [Files ($MFT)](#-files-mft)
 - [YARA](#-yara)
+- [Carry a case to another computer](#-carry-a-case-to-another-computer)
 - [Seals](#-seals)
 - [Views](#-views)
 - [Configuration](#-configuration)
@@ -180,7 +185,7 @@ Or right-click **`launch.bat`** → *Run as administrator*, which handles the
 virtualenv, the install and opens the browser for you.
 
 ```
-Kage DFIR Toolkit 2.1.0
+Kage DFIR Toolkit 2.2.0
   code      C:\Kage\dfirconsole
   workspace C:\Kage
   open      http://127.0.0.1:8787
@@ -280,11 +285,12 @@ Without keys, enrichment is marked *skipped* and the summary step writes a
 
 Top right of the dashboard:
 
-- **Report** — printable HTML, thirteen numbered sections, ready for PDF
+- **Report** — printable HTML, fourteen numbered sections, ready for PDF
 - **JSON** — the complete state, seals included
 - **Log** — everything the console produced
+- **Save case** — one `.kage` file, to open the same dashboard elsewhere
 
-> 💡 **Replay a single step:** double-click its tag in the left column. Useful
+> 💡 **Replay a single step:** the ↻ button on its tag in the left column. Useful
 > when Hayabusa fails but the collection is fine — no need to collect twice.
 
 ---
@@ -514,6 +520,11 @@ If the licence line shows `[!]`, THOR will start and stop immediately.
 Tick **YARA scan** in the chain and run it. Verdicts appear live as files are
 examined — alerts, warnings, notices *and* clean files, each with its hash.
 
+**Everything in that scope is scanned.** THOR Lite runs with `--intense
+--allfiles` by default: large and ordinary files included, without its speed
+limits. On a server in production, replace them in **Settings → THOR Lite
+arguments**.
+
 **No time limit by default.** A three-hour sweep is a decision, not an anomaly.
 Set one in minutes if you want a ceiling.
 
@@ -524,7 +535,7 @@ Set one in minutes if you want a ceiling.
 
 ## 🔗 The chain
 
-Eleven steps. Tick what you need, double-click a tag to replay one alone.
+Twelve steps. Tick what you need, press ↻ on a tag to replay one alone.
 
 | # | Step | What actually runs |
 |---|---|---|
@@ -536,13 +547,16 @@ Eleven steps. Tick what you need, double-click a tag to replay one alone.
 | 06 | Update the Sigma rules | `hayabusa update-rules` |
 | 07 | Build the timeline | `hayabusa <csv\|dfir>-timeline -d <Logs> -o hayabusa-output.csv -r <rules>` |
 | 08 | Analyse the timeline | score, alert families, indicator extraction |
-| 09 | YARA scan *(optional)* | `thor64-lite.exe --nocsv -p <chosen folder>` |
-| 10 | Enrich the indicators | VirusTotal v3 · AbuseIPDB v2 |
-| 11 | Write the summary | your AI provider, or a local write-up |
+| 09 | Read the file table | the `$MFT` from the CyLR archive, the disk image, the live disk, or a file you choose |
+| 10 | YARA scan *(optional)* | `thor64-lite.exe --intense --allfiles --nocsv -p <chosen folder>` |
+| 11 | Enrich the indicators | VirusTotal v3 · AbuseIPDB v2 |
+| 12 | Write the summary | your AI provider, or a local write-up |
 
 The Hayabusa subcommand is read from its own help output, so v3
 (`csv-timeline`) and v4 (`dfir-timeline`) both work, and unsupported flags are
-dropped rather than failing the command.
+dropped rather than failing the command. Rules that read file and registry
+auditing, off by default since Hayabusa 4.6, are switched on. Hayabusa itself is
+updated when a newer version is out.
 
 ---
 
@@ -700,6 +714,51 @@ verdict rests on about half the available information — and the report says so
 
 ---
 
+## 🗂️ Files ($MFT)
+
+![Files](docs/files.jpg)
+
+The `$MFT` holds one record per file that is, or was, on the disk. Kage reads
+every one of them, in seconds.
+
+**Files that deserve a look**
+
+| Finding | How it is recognised |
+|---|---|
+| Faked date | a program shows a creation date older than the one Windows recorded |
+| Known tool | mimikatz, Rubeus, PsExec, rclone, ngrok… by name |
+| Credential store copy | LSASS dump, `ntds.dit`, saved SAM or SECURITY hive |
+| Hidden stream | a program or data stored behind another file |
+| Web page added alone | an `.aspx`, `.php`, `.jsp` that came outside any deployment |
+| Disguised name | `invoice.pdf.exe`, reversed text |
+| Program in an odd folder | Temp, Public, PerfLogs, Recycle Bin, root of the drive… |
+| Ransomware trace | the same note in many folders, documents renamed in bulk |
+
+Each one names the closest serious alert of the timeline, when there is one
+within ten minutes.
+
+**What the disk remembers**
+
+Programs run (prefetch) · documents opened · Recycle Bin with original paths and
+deletion times · the text of small deleted scripts and notes · downloads with
+their address · scheduled tasks and startup items · remote access tools · large
+archives · user profiles and PowerShell history · deleted event logs and IIS
+logs.
+
+**Search every file of the disk** by words, state and date, or take the whole
+table as a CSV.
+
+The `$MFT` comes from the CyLR archive, the disk image, or the live disk. To read
+one extracted by another tool, set its path in **Settings → $MFT file**, or skip
+the console:
+
+```
+kage.exe --mft D:\collection\C\$MFT      findings on screen, every entry in a CSV
+kage.exe --mft D:\case\PC07.E01          straight from a disk image
+```
+
+---
+
 ## 🔬 YARA
 
 ![YARA](docs/yara.jpg)
@@ -724,6 +783,24 @@ banner lines — version, build, hostname, working directory, argument list,
 uptime — and closes with a summary. None of it describes the host being
 examined, so none of it reaches the view. Hashes from alerts are pushed into the
 indicator list, ready for VirusTotal.
+
+---
+
+## 💼 Carry a case to another computer
+
+Collect on the machine, analyse at your desk:
+
+1. On the machine: **Save case**, next to Report. You get one file, `<case>.kage`.
+   Every run also leaves it in `output\`.
+2. On your computer: **Open case**, or `kage.exe --open <case>.kage`.
+
+You get the same dashboard: score, alerts, indicators, system, files, YARA,
+summary, steps with their seals, and the log. The search over the whole file
+table works too, and the enrichment and the summary can be run again.
+
+The file holds no API key and no password, and its content is checked by SHA-256
+when it is opened. The raw evidence stays in the workspace of the machine: copy
+the `evidence\` folder too if you need it.
 
 ---
 
@@ -758,6 +835,7 @@ lives server-side and a full refresh restores it.
 | `/alerts` | alerts by severity and family |
 | `/indicators` | indicators with VirusTotal / AbuseIPDB reputation |
 | `/system` | machine, accounts, network, disk root, coverage |
+| `/files` | what the `$MFT` says, and a search over every file of the disk |
 | `/yara` | THOR verdicts, live during the scan |
 | `/attack` | inferred ATT&CK tactics |
 | `/summary` | written report |
@@ -807,7 +885,7 @@ explicit evidence-gaps section naming what the logging could not have shown.
 
 ## 📄 The report
 
-`/api/report.html` — self-contained, dark, thirteen numbered sections, ready to
+`/api/report.html` — self-contained, dark, fourteen numbered sections, ready to
 print to PDF. No external resource: it stays readable in ten years on an offline
 machine.
 
@@ -932,18 +1010,21 @@ kage.exe --demo                        synthetic data, no collection
 kage.exe --image D:\case\PC07.E01      start on a disk image
 kage.exe --remote PC07                 start on a remote host (WinRM)
 kage.exe --remote PC07 --remote-user .\Administrator   password asked once
+kage.exe --open PC07.kage              open a case saved on another computer
+kage.exe --mft D:\case\$MFT             read an $MFT or the one of a disk image, then exit
 kage.exe --no-browser                  do not open the browser
 kage.exe --check                       environment check, writes nothing
 kage.exe --version                     print the version
 
 python preflight.py D:\CASE42          check another workspace
 
-python -m pytest tests/ -q             252 tests, disk images and remote hosts included
+python -m pytest tests/ -q             294 tests, disk images and remote hosts included
 python tests/ui_check.py               browser: full chain, reading pane
 python tests/ui_nav.py                 browser: navigation, counts, histogram
 python tests/ui_flood.py               browser: 6000 log lines at once
 python tests/ui_buttons.py             browser: every button, filter and export
 python tests/ui_regressions.py         browser: settings, second tab, YARA volume
+python tests/ui_case.py                browser: files page, case carried to another computer
 python tests/e2e_sources.py --hayabusa <dir> --logs <evtx dir> [--images <dir>]
                                        every source, real Hayabusa, same results
 python tests/winrm_e2e.py <host> <user> <password>   real WinRM: full remote chain against a lab host
@@ -1008,8 +1089,8 @@ Two GitHub Actions workflows live in `.github/workflows/`:
 Pushing a tag publishes a release with both files and `SHA256SUMS.txt`:
 
 ```bash
-git tag v2.1.0
-git push origin v2.1.0
+git tag v2.2.0
+git push origin v2.2.0
 ```
 
 To build locally:

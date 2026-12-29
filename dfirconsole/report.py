@@ -186,7 +186,7 @@ def _steps_table(steps: list[dict]) -> str:
         rows.append(
             f"<tr><td>{_esc(step.get('label'))}</td>"
             f"<td>{_esc(STATUS_LABEL.get(step.get('status'), step.get('status')))}</td>"
-            f"<td>{duration}</td><td>{seal}</td>"
+            f"<td>{_esc(duration)}</td><td>{seal}</td>"
             f"<td class='v'>{_esc(step.get('message'))}</td></tr>"
         )
     return (
@@ -225,9 +225,9 @@ def _ioc_table(iocs: list[dict]) -> str:
         css = "vd-" + verdict.replace(" ", "")
         rows.append(
             f"<tr><td>{_esc(ioc.get('type'))}</td><td class='v'>{_esc(ioc.get('value'))}</td>"
-            f"<td>{ioc.get('count', 0)}</td>"
+            f"<td>{_esc(ioc.get('count', 0))}</td>"
             f"<td><span class='vd {css}'>{_esc(verdict)}</span></td>"
-            f"<td class='v'>{' · '.join(reputation) or '—'}</td></tr>"
+            f"<td class='v'>{_esc(' · '.join(reputation) or '—')}</td></tr>"
         )
     return (
         "<table><colgroup><col style='width:9%'><col style='width:32%'>"
@@ -271,7 +271,7 @@ def _excluded(report: dict) -> str:
     if not rules:
         return ""
     names = "; ".join(f"{_esc(name)} ({count})" for name, count in rules)
-    return (f"<p class='note'>{report.get('self_noise', 0)} event(s) attributed to the triage "
+    return (f"<p class='note'>{_esc(report.get('self_noise', 0))} event(s) attributed to the triage "
             f"tooling and left out of the score: {names}.</p>")
 
 
@@ -362,9 +362,9 @@ def _system_html(system: dict | None) -> str:
 
     network = system.get("network", {})
     if network.get("available", True):
-        resume = (f"<p>{network.get('listening', 0)} listening port(s), "
-                  f"{network.get('established', 0)} established connection(s), "
-                  f"{network.get('flagged', 0)} flagged socket(s).</p>")
+        resume = (f"<p>{_esc(network.get('listening', 0))} listening port(s), "
+                  f"{_esc(network.get('established', 0))} established connection(s), "
+                  f"{_esc(network.get('flagged', 0))} flagged socket(s).</p>")
     else:
         resume = f"<p class='none'>{_esc(network.get('note') or 'Not available.')}</p>"
         conn_table = ""
@@ -395,7 +395,7 @@ def _system_html(system: dict | None) -> str:
         chan_rows = "".join(
             f"<tr><td>{_esc(c['verdict'])}</td><td>{_esc(c['label'])}</td>"
             f"<td>{_esc(c['importance'])}</td>"
-            f"<td class='v'>{c['records'] or '—'}</td>"
+            f"<td class='v'>{_esc(c['records'] or '—')}</td>"
             f"<td class='v'>{_esc(c['comment'])}</td></tr>"
             for c in coverage.get("channels", [])
         )
@@ -405,7 +405,7 @@ def _system_html(system: dict | None) -> str:
             for a in coverage.get("audit", [])
         )
         cov_html = (
-            f"<p><strong>Coverage {coverage.get('score', 0)}/100</strong> — "
+            f"<p><strong>Coverage {_esc(coverage.get('score', 0))}/100</strong> — "
             f"{_esc(coverage.get('verdict', ''))}. Read this next to the risk "
             "score: it says how much of the activity the machine was able to "
             "record.</p>" + gaps
@@ -438,6 +438,43 @@ REPORT_FONTS = (("Archivo", "archivo", 700), ("Archivo", "archivo", 800),
                 ("IBM Plex Mono", "ibm-plex-mono", 400),
                 ("IBM Plex Sans", "ibm-plex-sans", 400), ("IBM Plex Sans", "ibm-plex-sans", 600))
 _FONT_CSS: str | None = None
+
+
+def _files_html(table: dict | None) -> str:
+    """What the $MFT says: the serious findings, then the first lines of each
+    group an investigation asks for."""
+    if not table:
+        return "<p class='none'>Not read.</p>"
+    parts = [f"<p>{table['records']:,} entries, {table['deleted']:,} of them deleted. SHA-256 of the "
+             f"$MFT: <span class='mono'>{_esc(str(table.get('sha256') or '—'))}</span></p>"]
+    serious = [f for f in table["findings"] if f.get("risk") in ("high", "medium")]
+    if serious:
+        rows = "".join(
+            f"<tr><td>{_esc(LEVEL_LABEL.get(f.get('risk'), '—'))}</td>"
+            f"<td class='v'>{_esc(_utc(f.get('name_created') or '—'))}</td>"
+            f"<td class='v'>{_esc(f.get('path'))}{' <em>(deleted)</em>' if f.get('deleted') else ''}</td>"
+            f"<td>{_esc('; '.join(map(str, f.get('why') or [])))}"
+            f"{'<br>Near: ' + _esc(f.get('near')) if f.get('near') else ''}</td></tr>"
+            for f in serious[:60])
+        parts.append("<table><colgroup><col style='width:9%'><col style='width:16%'>"
+                     "<col style='width:38%'><col></colgroup><thead><tr><th>Risk</th><th>Created</th>"
+                     f"<th>File</th><th>Why</th></tr></thead><tbody>{rows}</tbody></table>"
+                     + _more(len(serious), 60, "file(s)"))
+    else:
+        parts.append("<p>No file stands out by its name, place, dates or streams.</p>")
+    for group in table["artefacts"]:
+        if not group["rows"]:
+            continue
+        rows = "".join(
+            f"<tr><td class='v'>{_esc(_utc(r.get('when') or r.get('created') or '—'))}</td>"
+            f"<td class='v'>{_esc(str(r.get('value') or '')[:300])}</td>"
+            f"<td class='v'>{_esc(r.get('path'))}{' <em>(deleted)</em>' if r.get('deleted') else ''}</td></tr>"
+            for r in group["rows"][:12])
+        parts.append(f"<h3>{_esc(group.get('title'))} ({group['total']:,})</h3>"
+                     "<table><colgroup><col style='width:17%'><col style='width:36%'><col></colgroup>"
+                     f"<thead><tr><th>Date</th><th>{_esc(group.get('column'))}</th><th>File</th></tr></thead>"
+                     f"<tbody>{rows}</tbody></table>" + _more(group["total"], 12, "in this group"))
+    return "".join(parts)
 
 
 def _font_faces() -> str:
@@ -504,6 +541,7 @@ def render(settings, case) -> str:
     severity = _severity(score) if report.get("total") or score else "medium"
 
     logged = (report.get("computers") or [["—"]])[0][0]
+    origin = getattr(case, "imported", None) or {}
     captured = ((case.system or {}).get("host") or {}).get("hostname") or ""
     host = logged if logged != "—" else (captured or "—")
     # Logs naming another machine than the one examined are worth a line:
@@ -511,6 +549,8 @@ def render(settings, case) -> str:
     if captured and logged != "—" and logged.split(".")[0].lower() != captured.lower():
         host = f"{captured} (logs name {logged})"
     evidence = _evidence_label(settings, case)
+    if origin:
+        evidence += f" · case opened from a file saved {_utc(origin.get('saved') or '')}"
     window = "—"
     if report.get("first_seen"):
         # Compact format: the date is repeated only when the window spans days.
@@ -527,7 +567,7 @@ def render(settings, case) -> str:
     if breakdown.get("components"):
         rows = "".join(
             f"<tr><td>{_esc(c['name'])}</td>"
-            f"<td class='v'>{c['value']} / {c['max']}</td>"
+            f"<td class='v'>{_esc(c['value'])} / {_esc(c['max'])}</td>"
             f"<td class='v'>{_esc(c['detail'])}</td></tr>"
             for c in breakdown["components"]
         )
@@ -537,7 +577,7 @@ def render(settings, case) -> str:
         )
 
     tallies = "".join(
-        f"<div class='t-{level}'><b>{levels.get(level, 0)}</b>"
+        f"<div class='t-{level}'><b>{_esc(levels.get(level, 0))}</b>"
         f"<span>{LEVEL_LABEL[level]}</span></div>"
         for level in ("critical", "high", "medium", "low", "informational")
     )
@@ -589,11 +629,11 @@ def render(settings, case) -> str:
 </header>
 
 <div class="verdict sev-{severity}">
-  <div class="num">{score}<small>out of 100</small></div>
+  <div class="num">{_esc(score)}<small>out of 100</small></div>
   <div>
     <h2>{_esc(ai.get("verdict") or report.get("verdict") or "Undetermined")}</h2>
     <p class="conf">Confidence {_esc(ai.get("confidence", "not assessed"))} ·
-    {report.get("total", 0)} events analysed</p>
+    {_esc(report.get("total", 0))} events analysed</p>
     {breakdown_html}
   </div>
 </div>
@@ -616,6 +656,7 @@ def render(settings, case) -> str:
 {_section("11", "Timeline alerts", _findings_table(report.get("findings", [])) + _excluded(report))}
 {_section("12", f"YARA scan ({scanner_name})", _bullets(_yara_lines(thor_alerts)))}
 {_section("13", "System context", _system_html(case.system))}
+{_section("14", "File table ($MFT)", _files_html(getattr(case, "mft", None)))}
 
 <footer class="foot">
   <span>{_esc(settings.case_name)} · {_esc(settings.workspace)}</span>

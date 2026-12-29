@@ -128,9 +128,9 @@ def main() -> int:
             check(b"fonts.googleapis.com" not in body, "no external font request")
 
             state = server.run([s for s in ("workspace", "tools", "collect", "system",
-                                            "rules", "timeline", "analyse", "ai")])
+                                            "rules", "timeline", "analyse", "mft", "ai")])
             statuses = {s["id"]: s["status"] for s in state["steps"]}
-            check(all(statuses[s] == "done" for s in ("collect", "timeline", "analyse", "ai")),
+            check(all(statuses[s] == "done" for s in ("collect", "timeline", "analyse", "mft", "ai")),
                   f"demonstration chain completed: {statuses}")
             report = state.get("report") or {}
             check(report.get("risk_score", 0) > 0, f"risk score {report.get('risk_score')}")
@@ -143,6 +143,21 @@ def main() -> int:
                   "JSON export: timeline, system context, tool version")
             _, log = http(server.base, "/api/console.log")
             check(len(log) > 200, "session log export")
+            _, saved = http(server.base, "/api/case/export")
+            (work / "demo.kage").write_bytes(saved)
+            check(len(saved) > 5000, "case saved")
+        finally:
+            server.stop()
+
+        # -- the same case on another computer
+        folder = work / "office"
+        folder.mkdir()
+        server = Server(binary, folder, "--open", str(work / "demo.kage"))
+        try:
+            _, body = http(server.base, "/api/state")
+            opened = json.loads(body)
+            check(bool(opened["imported"]) and (opened.get("report") or {}).get("risk_score")
+                  == report.get("risk_score") and bool(opened.get("mft")), "case opened elsewhere")
         finally:
             server.stop()
 
@@ -153,9 +168,9 @@ def main() -> int:
         shutil.copy(FIXTURE, image)
         server = Server(binary, folder, "--image", str(image))
         try:
-            state = server.run(["workspace", "collect", "system"])
+            state = server.run(["workspace", "collect", "system", "mft"])
             statuses = {s["id"]: s["status"] for s in state["steps"]}
-            check(statuses["collect"] == "done" and statuses["system"] == "done",
+            check(all(statuses[s] == "done" for s in ("collect", "system", "mft")),
                   f"image chain completed: {statuses}")
             host = ((state.get("system") or {}).get("host") or {})
             check(host.get("hostname") == "WS-FINANCE-07",

@@ -38,7 +38,7 @@ try:
 
         page.goto(f"http://127.0.0.1:{PORT}/", wait_until="networkidle")
         page.wait_for_timeout(1200)
-        assert page.locator(".tag").count() == 11, "all 11 custody tags must render"
+        assert page.locator(".tag").count() == 12, "all 12 custody tags must render"
         page.screenshot(path=str(WORK / "01-repos.png"), full_page=False)
 
         # Run the whole chain

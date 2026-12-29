@@ -129,5 +129,12 @@ class EventBus:
                 message = message[:4000] + " … (cut, whole line in the log file)"
             self.emit("log", message=message, level=level, step=step)
 
+    def restore(self, events: list[dict]) -> None:
+        """Put back the log of a case opened from a file, with its own times."""
+        with self._lock:
+            for event in events:
+                self._seq += 1
+                self._history.append({"seq": self._seq, "kind": "log", **event})
+
     def clear_history(self) -> None:
         self._history.clear()
